@@ -1,0 +1,28 @@
+# Build artifacts
+build/
+*.o
+*.a
+*.dylib
+*.metallib
+*.air
+
+# Model weights, quantized containers, and runtime logs
+models/
+logs/
+*.bin
+*.safetensors
+*.gguf
+*.log
+
+# Secrets & local config
+.env
+*api-key*
+*.key
+*.pem
+*.pub
+
+# OS & Python
+.DS_Store
+__pycache__/
+*.pyc
+.venv/

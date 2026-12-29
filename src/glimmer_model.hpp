@@ -1,0 +1,57 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace mg {
+
+struct GenStats {
+    double load_sec = 0.0;
+    double ttft_ms = 0.0;
+    double prefill_tps = 0.0;
+    double decode_tps = 0.0;
+    int prompt_tokens = 0;
+    int gen_tokens = 0;
+    int spec_steps = 0;
+    double mean_accept = 0.0;
+};
+
+class GlimmerEngine {
+public:
+    GlimmerEngine();
+    ~GlimmerEngine();
+
+    GlimmerEngine(const GlimmerEngine&) = delete;
+    GlimmerEngine& operator=(const GlimmerEngine&) = delete;
+
+    // Load Blackfrost / Meta Muse-Glimmer-1.5-30B (MGQ4 .bin or BF16 safetensors dir)
+    bool init(const std::string& model_dir,
+              const std::string& shader_dir,
+              uint32_t max_ctx = 8192);
+
+    // Optional: load quantized DFlash-2 assistant (.bin) for 16-token speculative decoding
+    bool load_drafter(const std::string& drafter_path);
+
+    // Reset KV cache position to 0
+    void reset();
+
+    // Forward a batch of tokens starting at cur_pos; returns argmax next token ID
+    // If out_logits != nullptr, copies final row's float[MG_VOCAB] logits.
+    uint32_t forward_tokens(const std::vector<uint32_t>& tokens,
+                            std::vector<float>* out_logits = nullptr);
+
+    // Generate max_new_tokens greedily starting from prompt_tokens
+    std::vector<uint32_t> generate_greedy(const std::vector<uint32_t>& prompt_tokens,
+                                          int max_new_tokens,
+                                          GenStats* stats = nullptr,
+                                          bool ignore_eos = false);
+
+    uint32_t current_pos() const;
+
+private:
+    struct Impl;
+    Impl* impl_;
+};
+
+} // namespace mg
