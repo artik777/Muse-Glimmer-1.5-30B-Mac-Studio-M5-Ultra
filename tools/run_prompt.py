@@ -11,16 +11,31 @@ DEFAULT_MODEL_ROOT = os.path.expanduser("~/models")
 BIN = os.path.join(REPO_ROOT, "build", "glimmer_metal")
 SHADERS = os.path.join(REPO_ROOT, "shaders")
 
+def _default_pair():
+    v3_m = os.path.join(DEFAULT_MODEL_ROOT, "Muse-Glimmer-1.5-30B-DERISKED-MGQ4v3.bin")
+    v3_d = os.path.join(DEFAULT_MODEL_ROOT, "Muse-Glimmer-1.5-30B-assistant-MGQ4v3.bin")
+    if os.path.exists(v3_m) and os.path.exists(v3_d):
+        return v3_m, v3_d
+    return (
+        os.path.join(DEFAULT_MODEL_ROOT, "Muse-Glimmer-1.5-30B-DERISKED-MGQ4v2.bin"),
+        os.path.join(DEFAULT_MODEL_ROOT, "Muse-Glimmer-1.5-30B-assistant-MGQ4v2.bin"),
+    )
+
 def main():
+    def_model, def_drafter = _default_pair()
     ap = argparse.ArgumentParser()
     ap.add_argument("prompt", nargs="?", default="Write a concise lock-free ring buffer in C17.")
     ap.add_argument("--tokenizer", default=os.path.join(DEFAULT_MODEL_ROOT, "Muse-Glimmer-1.5-30B-DERISKED"))
-    ap.add_argument("--model", default=os.path.join(DEFAULT_MODEL_ROOT, "Muse-Glimmer-1.5-30B-DERISKED-MGQ4v2.bin"))
-    ap.add_argument("--drafter", default=os.path.join(DEFAULT_MODEL_ROOT, "Muse-Glimmer-1.5-30B-assistant-MGQ4v2.bin"))
+    ap.add_argument("--model", default=def_model)
+    ap.add_argument("--drafter", default=def_drafter)
     ap.add_argument("--no-draft", action="store_true")
     ap.add_argument("--effort", default="low", choices=["off", "low", "medium", "high", "xhigh"])
     ap.add_argument("--max-tokens", type=int, default=128)
     ap.add_argument("--ctx", type=int, default=8192)
+    ap.add_argument("--temp", type=float, default=0.0)
+    ap.add_argument("--top-p", type=float, default=1.0)
+    ap.add_argument("--top-k", type=int, default=64)
+    ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--raw", action="store_true", help="Pass raw text without chat template")
     ap.add_argument("--top5", action="store_true")
     ap.add_argument("--ignore-eos", action="store_true")
@@ -50,6 +65,8 @@ def main():
         cmd.append("--top5")
     if args.ignore_eos:
         cmd.append("--ignore-eos")
+    if args.temp > 0.0:
+        cmd += ["--temp", str(args.temp), "--top-p", str(args.top_p), "--top-k", str(args.top_k), "--seed", str(args.seed)]
 
     proc = subprocess.run(cmd, capture_output=True, text=True)
     print(proc.stdout, end="")

@@ -36,6 +36,8 @@ struct DfQkRopeArgs {
 struct DfAttnArgs {
     uint pos0;
     float sm_scale;
+    uint sc_row_off;
+    uint sc_row_stride;
 };
 
 struct DfAttnNaxArgs {
@@ -291,6 +293,62 @@ void mg_df_conv_prep_i8_g256(
         int8_t(rint(clamp(acc1[2] * inv, -127.0f, 127.0f))),
         int8_t(rint(clamp(acc1[3] * inv, -127.0f, 127.0f))));
     if (lane == 0u) y_sc[ulong(g) * DF_BLOCK + r] = gsc;
+}
+
+// 4d. Wave 14: Batched Side-0 dynamic causal conv + I8_G256 Quantization across all K*16 rows!
+//     Grid: (4, M_tot, 1), TG: (256, 1, 1) -> 1 dispatch for all K slots!
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void mg_df_conv_prep_i8_g256_batch(
+    device const bfloat* x    [[buffer(0)]],
+    device const bfloat* dyn  [[buffer(1)]],
+    device const bfloat* base [[buffer(2)]],
+    device char4* y_i8        [[buffer(3)]],
+    device float* y_sc        [[buffer(4)]], // [26, M_tot]
+    constant uint& M_tot      [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint g = tg.x * 8u + sg;
+    const uint r = tg.y;
+    const uint G = MG_HIDDEN >> 8; // 26
+    if (g >= G || r >= M_tot) return;
+    const uint r_in = r & 15u;
+
+    device const bfloat* dr = dyn + ulong(r) * DF_DYN_DIM;
+    float acc0[4], acc1[4];
+    const uint ch0 = (g << 8) + (lane << 2);
+    const uint ch1 = ch0 + 128u;
+    #pragma clang loop unroll(full)
+    for (uint k = 0u; k < 4u; ++k) {
+        const uint c0 = ch0 + k, c1 = ch1 + k;
+        const uint cg0 = c0 >> 4, cg1 = c1 >> 4;
+        float a0 = 0.0f, a1 = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint t = 0u; t < DF_CONV_K; ++t) {
+            if (r_in < t) break;
+            a0 += (float(base[ulong(t) * MG_HIDDEN + c0]) + float(dr[t * DF_GROUPS + cg0])) * float(x[ulong(r - t) * MG_HIDDEN + c0]);
+            a1 += (float(base[ulong(t) * MG_HIDDEN + c1]) + float(dr[t * DF_GROUPS + cg1])) * float(x[ulong(r - t) * MG_HIDDEN + c1]);
+        }
+        acc0[k] = a0; acc1[k] = a1;
+    }
+    const float m0 = max(max(fabs(acc0[0]), fabs(acc0[1])), max(fabs(acc0[2]), fabs(acc0[3])));
+    const float m1 = max(max(fabs(acc1[0]), fabs(acc1[1])), max(fabs(acc1[2]), fabs(acc1[3])));
+    const float am = simd_max(max(m0, m1));
+    const float gsc = (am > 1e-8f) ? (am / 127.0f) : 1.0f;
+    const float inv = (am > 1e-8f) ? (127.0f / am) : 0.0f;
+    const ulong base4 = ulong(r) * (MG_HIDDEN >> 2) + ulong(g) * 64u + lane;
+    y_i8[base4] = char4(
+        int8_t(rint(clamp(acc0[0] * inv, -127.0f, 127.0f))),
+        int8_t(rint(clamp(acc0[1] * inv, -127.0f, 127.0f))),
+        int8_t(rint(clamp(acc0[2] * inv, -127.0f, 127.0f))),
+        int8_t(rint(clamp(acc0[3] * inv, -127.0f, 127.0f))));
+    y_i8[base4 + 32u] = char4(
+        int8_t(rint(clamp(acc1[0] * inv, -127.0f, 127.0f))),
+        int8_t(rint(clamp(acc1[1] * inv, -127.0f, 127.0f))),
+        int8_t(rint(clamp(acc1[2] * inv, -127.0f, 127.0f))),
+        int8_t(rint(clamp(acc1[3] * inv, -127.0f, 127.0f))));
+    if (lane == 0u) y_sc[ulong(g) * M_tot + r] = gsc;
 }
 
 // 5. Side-1 dynamic causal conv + residual add: res += conv1(upd, dyn, base[1])
@@ -576,7 +634,8 @@ void mg_df_attn_i8_g256(
             int8_t(rint(clamp(yv.y * inv, -127.0f, 127.0f))),
             int8_t(rint(clamp(yv.z * inv, -127.0f, 127.0f))),
             int8_t(rint(clamp(yv.w * inv, -127.0f, 127.0f))));
-        if (sg == 0u && lane == 0u) out_sc[ulong(pair) * DF_BLOCK + r] = gsc;
+        const uint r_stride = (a.sc_row_stride > 0u) ? a.sc_row_stride : DF_BLOCK;
+        if (sg == 0u && lane == 0u) out_sc[ulong(pair) * r_stride + (a.sc_row_off + r)] = gsc;
     }
 }
 

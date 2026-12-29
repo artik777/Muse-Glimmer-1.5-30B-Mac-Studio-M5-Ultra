@@ -563,6 +563,116 @@ void mg_post_norm_add_pre_norm_i8_g256(
     }
 }
 
+// 3e. Wave 14: FUSED Split-K Reduce(O_proj / MLP Down) + Post-Norm + Residual Add + Pre-Norm + I8_G256!
+//     Eliminates 104 mg_splitk_reduce_bf16 dispatches + 104 MTLBarriers + buf_upd round-trip (-0.55 ms C=1, -0.52 ms C=8!)
+//     Bit-exact with mg_splitk_reduce_bf16 + mg_post_norm_add_pre_norm_i8_g256 (rounds reduced sum to bfloat before post-norm).
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void mg_sk_reduce_post_add_pre_i8_g256(
+    device bfloat* res           [[buffer(0)]],
+    device const float4* partial [[buffer(1)]],
+    device const bfloat* w_post  [[buffer(2)]],
+    device const bfloat* w_pre   [[buffer(3)]],
+    device char4* x_i8           [[buffer(4)]],
+    device float* x_sc           [[buffer(5)]],
+    constant MgNormArgs& a       [[buffer(6)]],
+    constant uint& sk            [[buffer(7)]],
+    uint r [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float part_u[8];
+    threadgroup float part_h[8];
+    if (r >= a.rows) return;
+    const uint G = a.D >> 8;
+    const uint D4 = a.D >> 2;
+    const ulong stride4 = ulong(a.rows) * D4;
+    const ulong r_off4  = ulong(r) * D4;
+    device uint2* rr = reinterpret_cast<device uint2*>(res + ulong(r) * a.D);
+    device char4* xo = x_i8 + r_off4;
+
+    float4 uv0[4], uv1[4];
+    float ss_u = 0.0f;
+    uint cnt = 0u;
+    for (uint g = sg; g < G; g += 8u) {
+        const uint d4_0 = (g << 6) + lane;
+        const uint d4_1 = d4_0 + 32u;
+        float4 s0 = partial[r_off4 + d4_0];
+        float4 s1 = partial[r_off4 + d4_1];
+        for (uint sp = 1u; sp < sk; ++sp) {
+            const ulong so = ulong(sp) * stride4 + r_off4;
+            s0 += partial[so + d4_0];
+            s1 += partial[so + d4_1];
+        }
+        const float4 u0 = float4(float(bfloat(s0.x)), float(bfloat(s0.y)), float(bfloat(s0.z)), float(bfloat(s0.w)));
+        const float4 u1 = float4(float(bfloat(s1.x)), float(bfloat(s1.y)), float(bfloat(s1.z)), float(bfloat(s1.w)));
+        uv0[cnt] = u0; uv1[cnt] = u1; ++cnt;
+        ss_u += dot(u0, u0) + dot(u1, u1);
+    }
+    ss_u = simd_sum(ss_u);
+    if (lane == 0u) part_u[sg] = ss_u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float tot_u = (part_u[0] + part_u[1] + part_u[2] + part_u[3]) + (part_u[4] + part_u[5] + part_u[6] + part_u[7]);
+    const float rstd_u = rsqrt(tot_u / float(a.D) + a.post_eps);
+
+    float4 hv0[4], hv1[4];
+    float ss_h = 0.0f;
+    uint idx = 0u;
+    for (uint g = sg; g < G; g += 8u) {
+        const uint d4_0 = (g << 6) + lane;
+        const uint d4_1 = d4_0 + 32u;
+        const float4 u0 = uv0[idx], u1 = uv1[idx];
+        const float4 wp0 = mg_load_bf16x4(w_post + (d4_0 << 2));
+        const float4 wp1 = mg_load_bf16x4(w_post + (d4_1 << 2));
+        const float4 n0 = float4(
+            float(bfloat(u0.x * rstd_u * (1.0f + wp0.x))), float(bfloat(u0.y * rstd_u * (1.0f + wp0.y))),
+            float(bfloat(u0.z * rstd_u * (1.0f + wp0.z))), float(bfloat(u0.w * rstd_u * (1.0f + wp0.w))));
+        const float4 n1 = float4(
+            float(bfloat(u1.x * rstd_u * (1.0f + wp1.x))), float(bfloat(u1.y * rstd_u * (1.0f + wp1.y))),
+            float(bfloat(u1.z * rstd_u * (1.0f + wp1.z))), float(bfloat(u1.w * rstd_u * (1.0f + wp1.w))));
+        const float4 r0 = float4(float2(as_type<bfloat2>(rr[d4_0].x)), float2(as_type<bfloat2>(rr[d4_0].y)));
+        const float4 r1 = float4(float2(as_type<bfloat2>(rr[d4_1].x)), float2(as_type<bfloat2>(rr[d4_1].y)));
+        const uint2 hp0 = mg_pack_bf16x4(r0 + n0);
+        const uint2 hp1 = mg_pack_bf16x4(r1 + n1);
+        rr[d4_0] = hp0; rr[d4_1] = hp1;
+        const float4 hb0 = float4(float2(as_type<bfloat2>(hp0.x)), float2(as_type<bfloat2>(hp0.y)));
+        const float4 hb1 = float4(float2(as_type<bfloat2>(hp1.x)), float2(as_type<bfloat2>(hp1.y)));
+        hv0[idx] = hb0; hv1[idx] = hb1; ++idx;
+        ss_h += dot(hb0, hb0) + dot(hb1, hb1);
+    }
+    ss_h = simd_sum(ss_h);
+    if (lane == 0u) part_h[sg] = ss_h;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float tot_h = (part_h[0] + part_h[1] + part_h[2] + part_h[3]) + (part_h[4] + part_h[5] + part_h[6] + part_h[7]);
+    const float rstd_h = rsqrt(tot_h / float(a.D) + a.eps);
+
+    idx = 0u;
+    for (uint g = sg; g < G; g += 8u) {
+        const uint d4_0 = (g << 6) + lane;
+        const uint d4_1 = d4_0 + 32u;
+        const float4 w0 = mg_load_bf16x4(w_pre + (d4_0 << 2));
+        const float4 w1 = mg_load_bf16x4(w_pre + (d4_1 << 2));
+        const float4 y0 = hv0[idx] * rstd_h * (a.pre_is_gemma ? (1.0f + w0) : w0);
+        const float4 y1 = hv1[idx] * rstd_h * (a.pre_is_gemma ? (1.0f + w1) : w1);
+        ++idx;
+        const float m0 = max(max(fabs(y0.x), fabs(y0.y)), max(fabs(y0.z), fabs(y0.w)));
+        const float m1 = max(max(fabs(y1.x), fabs(y1.y)), max(fabs(y1.z), fabs(y1.w)));
+        const float am = simd_max(max(m0, m1));
+        const float gsc = (am > 1e-8f) ? (am / 127.0f) : 1.0f;
+        const float inv = (am > 1e-8f) ? (127.0f / am) : 0.0f;
+        xo[d4_0] = char4(
+            int8_t(rint(clamp(y0.x * inv, -127.0f, 127.0f))),
+            int8_t(rint(clamp(y0.y * inv, -127.0f, 127.0f))),
+            int8_t(rint(clamp(y0.z * inv, -127.0f, 127.0f))),
+            int8_t(rint(clamp(y0.w * inv, -127.0f, 127.0f))));
+        xo[d4_1] = char4(
+            int8_t(rint(clamp(y1.x * inv, -127.0f, 127.0f))),
+            int8_t(rint(clamp(y1.y * inv, -127.0f, 127.0f))),
+            int8_t(rint(clamp(y1.z * inv, -127.0f, 127.0f))),
+            int8_t(rint(clamp(y1.w * inv, -127.0f, 127.0f))));
+        if (lane == 0u) x_sc[ulong(g) * a.rows + r] = gsc;
+    }
+}
+
 // 3c. Quantize a single FP32 row [1, D] -> char4 y_i8[1, D/4] + float y_sc[D/256] (for M=1 W4A8_G256 parity!)
 [[kernel, max_total_threads_per_threadgroup(256)]]
 void mg_quant_i8_g256_row(
@@ -623,6 +733,70 @@ void mg_quant_i8_g128_row(
         int8_t(rint(clamp(y0.z * inv, -127.0f, 127.0f))),
         int8_t(rint(clamp(y0.w * inv, -127.0f, 127.0f))));
     if (lane == 0u) y_sc[g] = gsc;
+}
+
+// 3f. Wave 14: Quantize BF16 [rows, D] -> I8_G256 (for W4A8_G256 64x64 sg8 Turbo Prefill!)
+//     Grid: ((D/256 + 7)/8, rows, 1), TG: (256, 1, 1) -> 1 simdgroup = 256 elements = 1 G256 group!
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void mg_quant_bf16_i8_g256(
+    device const bfloat* x [[buffer(0)]],
+    device char4* y_i8     [[buffer(1)]],
+    device float* y_sc     [[buffer(2)]],
+    constant uint2& dr     [[buffer(3)]], // x=D, y=rows
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint g = tg.x * 8u + sg;
+    const uint r = tg.y;
+    const uint G = dr.x >> 8;
+    if (g >= G || r >= dr.y) return;
+    const ulong base4 = ulong(r) * (dr.x >> 2) + (ulong(g) << 6) + lane;
+    const float4 y0 = mg_load_bf16x4(x + (base4 << 2));
+    const float4 y1 = mg_load_bf16x4(x + ((base4 + 32u) << 2));
+    const float am = simd_max(max(max(max(fabs(y0.x), fabs(y0.y)), max(fabs(y0.z), fabs(y0.w))),
+                                  max(max(fabs(y1.x), fabs(y1.y)), max(fabs(y1.z), fabs(y1.w)))));
+    const float gsc = (am > 1e-8f) ? (am / 127.0f) : 1.0f;
+    const float inv = (am > 1e-8f) ? (127.0f / am) : 0.0f;
+    y_i8[base4] = char4(int8_t(rint(clamp(y0.x * inv, -127.0f, 127.0f))), int8_t(rint(clamp(y0.y * inv, -127.0f, 127.0f))),
+                        int8_t(rint(clamp(y0.z * inv, -127.0f, 127.0f))), int8_t(rint(clamp(y0.w * inv, -127.0f, 127.0f))));
+    y_i8[base4 + 32u] = char4(int8_t(rint(clamp(y1.x * inv, -127.0f, 127.0f))), int8_t(rint(clamp(y1.y * inv, -127.0f, 127.0f))),
+                              int8_t(rint(clamp(y1.z * inv, -127.0f, 127.0f))), int8_t(rint(clamp(y1.w * inv, -127.0f, 127.0f))));
+    if (lane == 0u) y_sc[ulong(g) * dr.y + r] = gsc;
+}
+
+// 3g. Wave 14: Fused SwiGLU(bfloat gate, bfloat up) -> I8_G256 (for W4A8_G256 Turbo Prefill!)
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void mg_swiglu_bf16_i8_g256(
+    device const bfloat* gate [[buffer(0)]],
+    device const bfloat* up   [[buffer(1)]],
+    device char4* y_i8        [[buffer(2)]],
+    device float* y_sc        [[buffer(3)]],
+    constant uint2& dr        [[buffer(4)]], // x=D (19968), y=rows
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint g = tg.x * 8u + sg;
+    const uint r = tg.y;
+    const uint G = dr.x >> 8;
+    if (g >= G || r >= dr.y) return;
+    const ulong base4 = ulong(r) * (dr.x >> 2) + (ulong(g) << 6) + lane;
+    const float4 g0 = mg_load_bf16x4(gate + (base4 << 2));
+    const float4 u0 = mg_load_bf16x4(up   + (base4 << 2));
+    const float4 g1 = mg_load_bf16x4(gate + ((base4 + 32u) << 2));
+    const float4 u1 = mg_load_bf16x4(up   + ((base4 + 32u) << 2));
+    const float4 y0 = float4(mg_silu(g0.x)*u0.x, mg_silu(g0.y)*u0.y, mg_silu(g0.z)*u0.z, mg_silu(g0.w)*u0.w);
+    const float4 y1 = float4(mg_silu(g1.x)*u1.x, mg_silu(g1.y)*u1.y, mg_silu(g1.z)*u1.z, mg_silu(g1.w)*u1.w);
+    const float am = simd_max(max(max(max(fabs(y0.x), fabs(y0.y)), max(fabs(y0.z), fabs(y0.w))),
+                                  max(max(fabs(y1.x), fabs(y1.y)), max(fabs(y1.z), fabs(y1.w)))));
+    const float gsc = (am > 1e-8f) ? (am / 127.0f) : 1.0f;
+    const float inv = (am > 1e-8f) ? (127.0f / am) : 0.0f;
+    y_i8[base4] = char4(int8_t(rint(clamp(y0.x * inv, -127.0f, 127.0f))), int8_t(rint(clamp(y0.y * inv, -127.0f, 127.0f))),
+                        int8_t(rint(clamp(y0.z * inv, -127.0f, 127.0f))), int8_t(rint(clamp(y0.w * inv, -127.0f, 127.0f))));
+    y_i8[base4 + 32u] = char4(int8_t(rint(clamp(y1.x * inv, -127.0f, 127.0f))), int8_t(rint(clamp(y1.y * inv, -127.0f, 127.0f))),
+                              int8_t(rint(clamp(y1.z * inv, -127.0f, 127.0f))), int8_t(rint(clamp(y1.w * inv, -127.0f, 127.0f))));
+    if (lane == 0u) y_sc[ulong(g) * dr.y + r] = gsc;
 }
 
 // 4. Fused Q/K RMSNorm + qk_scale (3.87 on Q) + RoPE (half-split) + KV cache write
