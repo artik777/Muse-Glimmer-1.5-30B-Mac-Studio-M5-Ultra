@@ -232,17 +232,18 @@ void mg_attn_nax_gqa16_split(
     uint tid [[thread_index_in_threadgroup]])
 {
     using namespace mpp::tensor_ops;
-    const uint kvh = tg.x;
-    const uint qg  = tg.y;
-    const uint sp  = tg.z;
-    if (kvh >= MG_KV_HEADS || qg >= 8u || sp >= a.splits) return;
+    const uint kvh    = tg.x;
+    const uint r_base = (tg.y >> 3) * 16u;
+    const uint qg     = tg.y & 7u;
+    const uint sp     = tg.z;
+    if (kvh >= MG_KV_HEADS || r_base >= a.rows || sp >= a.splits) return;
 
     const uint h0 = kvh * MG_GQA_RATIO + qg * 2u;
-    const uint M = min(a.rows, 16u);
+    const uint M = min(a.rows - r_base, 16u);
     const bool is_sliding = (a.ring_mask != 0u);
-    const uint max_qpos = a.is_tree ? (a.start_pos + 15u) : (a.start_pos + M - 1u);
+    const uint max_qpos = a.is_tree ? (a.start_pos + 15u) : (a.start_pos + r_base + M - 1u);
     const uint k_min_all = (is_sliding && (a.start_pos + 1u) > a.window) ? (a.start_pos + 1u - a.window) : 0u;
-    const uint k_end_all = a.is_tree ? (a.start_pos + M) : (max_qpos + 1u);
+    const uint k_end_all = a.is_tree ? (a.start_pos + a.rows) : (max_qpos + 1u);
     const uint total_k = (k_end_all > k_min_all) ? (k_end_all - k_min_all) : 0u;
 
     const uint chunk = (total_k + a.splits - 1u) / a.splits;
@@ -254,7 +255,7 @@ void mg_attn_nax_gqa16_split(
             const uint r = tid & 15u;
             const uint hi = tid >> 4;
             if (r < M) {
-                const ulong idx = (ulong(r) * MG_HEADS + (h0 + hi)) * a.splits + sp;
+                const ulong idx = (ulong(r_base + r) * MG_HEADS + (h0 + hi)) * a.splits + sp;
                 part_m[idx] = -INFINITY;
                 part_l[idx] = 0.0f;
             }
@@ -277,7 +278,7 @@ void mg_attn_nax_gqa16_split(
         const uint hi = qr >> 4;
         float4 qv = float4(0.0f);
         if (r < M) {
-            qv = mg_load_bf16x4(q + (ulong(r) * MG_HEADS + (h0 + hi)) * MG_HEAD_DIM + (d4 << 2)) * a.sm_scale;
+            qv = mg_load_bf16x4(q + (ulong(r_base + r) * MG_HEADS + (h0 + hi)) * MG_HEAD_DIM + (d4 << 2)) * a.sm_scale;
         }
         smQ[qr * 128u + (d4 << 2) + 0u] = bfloat(qv.x);
         smQ[qr * 128u + (d4 << 2) + 1u] = bfloat(qv.y);
@@ -312,9 +313,10 @@ void mg_attn_nax_gqa16_split(
     const uint qr  = tid >> 2;  // 0..31
     const uint sub = tid & 3u;  // 0..3 (each thread handles 8 cols of the 32-col score row)
     const uint r_me = qr & 15u;
-    const uint q_pos_me = a.is_tree ? (a.start_pos + a.tree_depth[r_me]) : (a.start_pos + r_me);
+    const uint r_abs = r_base + r_me;
+    const uint q_pos_me = (r_me < M) ? (a.is_tree ? (a.start_pos + a.tree_depth[r_abs]) : (a.start_pos + r_abs)) : 0u;
     const uint k_min_me = (is_sliding && (q_pos_me + 1u) > a.window) ? (q_pos_me + 1u - a.window) : 0u;
-    const uint r_mask_me = a.is_tree ? a.tree_mask[r_me] : 0xffffffffu;
+    const uint r_mask_me = (r_me < M && a.is_tree) ? a.tree_mask[r_abs] : 0xffffffffu;
 
     for (uint kb = sp_start; kb < sp_end; kb += 32u) {
         const uint klen = min(32u, sp_end - kb);
@@ -417,7 +419,7 @@ void mg_attn_nax_gqa16_split(
         const uint r  = tid & 15u;
         const uint hi = tid >> 4;
         if (r < M) {
-            const ulong idx = (ulong(r) * MG_HEADS + (h0 + hi)) * a.splits + sp;
+            const ulong idx = (ulong(r_base + r) * MG_HEADS + (h0 + hi)) * a.splits + sp;
             part_m[idx] = row_m[tid];
             part_l[idx] = row_l[tid];
         }
@@ -431,7 +433,7 @@ void mg_attn_nax_gqa16_split(
             const uint r  = qr_i & 15u;
             const uint hi = qr_i >> 4;
             if (r < M) {
-                const ulong oidx = (ulong(r) * MG_HEADS + (h0 + hi)) * a.splits + sp;
+                const ulong oidx = (ulong(r_base + r) * MG_HEADS + (h0 + hi)) * a.splits + sp;
                 part_o[oidx * MG_HEAD_DIM + d] = accO[i];
             }
         }
@@ -752,14 +754,15 @@ void mg_attn_nax_gqa16_split_i8(
     uint tid [[thread_index_in_threadgroup]])
 {
     using namespace mpp::tensor_ops;
-    const uint kvh = tg.x;
-    const uint qg  = tg.y;
-    const uint sp  = tg.z;
-    if (kvh >= MG_KV_HEADS || qg >= 8u || sp >= a.splits) return;
+    const uint kvh    = tg.x;
+    const uint r_base = (tg.y >> 3) * 16u;
+    const uint qg     = tg.y & 7u;
+    const uint sp     = tg.z;
+    if (kvh >= MG_KV_HEADS || r_base >= a.rows || sp >= a.splits) return;
 
     const uint h0 = kvh * MG_GQA_RATIO + qg * 2u;
-    const uint M = min(a.rows, 16u);
-    const uint k_end_all = a.is_tree ? (a.start_pos + M) : (a.start_pos + M);
+    const uint M = min(a.rows - r_base, 16u);
+    const uint k_end_all = a.start_pos + a.rows;
     const uint chunk = (k_end_all + a.splits - 1u) / a.splits;
     const uint sp_start = sp * chunk;
     const uint sp_end   = min(sp_start + chunk, k_end_all);
@@ -768,7 +771,7 @@ void mg_attn_nax_gqa16_split_i8(
         if (tid < 32u) {
             const uint r = tid & 15u, hi = tid >> 4;
             if (r < M) {
-                const ulong idx = (ulong(r) * MG_HEADS + (h0 + hi)) * a.splits + sp;
+                const ulong idx = (ulong(r_base + r) * MG_HEADS + (h0 + hi)) * a.splits + sp;
                 part_m[idx] = -INFINITY; part_l[idx] = 0.0f;
             }
         }
@@ -785,7 +788,7 @@ void mg_attn_nax_gqa16_split_i8(
 
     for (uint i = tid; i < 32u * 32u; i += 128u) {
         const uint qr = i >> 5, d4 = i & 31u, r = qr & 15u, hi = qr >> 4;
-        float4 qv = (r < M) ? (mg_load_bf16x4(q + (ulong(r) * MG_HEADS + (h0 + hi)) * MG_HEAD_DIM + (d4 << 2)) * a.sm_scale) : float4(0.0f);
+        float4 qv = (r < M) ? (mg_load_bf16x4(q + (ulong(r_base + r) * MG_HEADS + (h0 + hi)) * MG_HEAD_DIM + (d4 << 2)) * a.sm_scale) : float4(0.0f);
         *reinterpret_cast<threadgroup uint2*>(smQ + qr * 128u + (d4 << 2)) = mg_pack_bf16x4(qv);
     }
     if (tid < 32u) { row_m[tid] = -INFINITY; row_l[tid] = 0.0f; row_alpha[tid] = 1.0f; }
@@ -808,9 +811,9 @@ void mg_attn_nax_gqa16_split_i8(
     for (int i = 0; i < accO.get_capacity(); ++i) if (accO.is_valid_element(i)) accO[i] = 0.0f;
 
     constexpr float LOG2E = 1.4426950408889634f;
-    const uint qr  = tid >> 2, sub = tid & 3u, r_me = qr & 15u;
-    const uint q_pos_me = a.is_tree ? (a.start_pos + a.tree_depth[r_me]) : (a.start_pos + r_me);
-    const uint r_mask_me = a.is_tree ? a.tree_mask[r_me] : 0xffffffffu;
+    const uint qr  = tid >> 2, sub = tid & 3u, r_me = qr & 15u, r_abs = r_base + r_me;
+    const uint q_pos_me = (r_me < M) ? (a.is_tree ? (a.start_pos + a.tree_depth[r_abs]) : (a.start_pos + r_abs)) : 0u;
+    const uint r_mask_me = (r_me < M && a.is_tree) ? a.tree_mask[r_abs] : 0xffffffffu;
 
     for (uint kb = sp_start; kb < sp_end; kb += 32u) {
         const uint klen = min(32u, sp_end - kb);
@@ -897,7 +900,7 @@ void mg_attn_nax_gqa16_split_i8(
     if (tid < 32u) {
         const uint r = tid & 15u, hi = tid >> 4;
         if (r < M) {
-            const ulong idx = (ulong(r) * MG_HEADS + (h0 + hi)) * a.splits + sp;
+            const ulong idx = (ulong(r_base + r) * MG_HEADS + (h0 + hi)) * a.splits + sp;
             part_m[idx] = row_m[tid]; part_l[idx] = row_l[tid];
         }
     }
@@ -907,7 +910,7 @@ void mg_attn_nax_gqa16_split_i8(
             auto idx = accO.get_multidimensional_index(i);
             const uint d = uint(idx[0]), qr_i = uint(idx[1]), r = qr_i & 15u, hi = qr_i >> 4;
             if (r < M) {
-                const ulong oidx = (ulong(r) * MG_HEADS + (h0 + hi)) * a.splits + sp;
+                const ulong oidx = (ulong(r_base + r) * MG_HEADS + (h0 + hi)) * a.splits + sp;
                 part_o[oidx * MG_HEAD_DIM + d] = accO[i];
             }
         }

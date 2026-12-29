@@ -63,10 +63,12 @@ int main(int argc, char** argv) {
 
     // Persistent worker mode for zero-cold-start OpenAI HTTP/SSE server (tools/glimmer_server.py)
     // Protocol:
-    //   C=1:   "<max_tokens> <ignore_eos:0|1> <id0,id1,...>"
-    //          -> "RESULT <ttft_ms> <decode_tps> <accept> <out_id0,out_id1,...>"
-    //   Batch: "BATCH <max_tokens> <ignore_eos:0|1> <p0_csv>;<p1_csv>;..."
-    //          -> "BATCH_RESULT <C> <prefill_ms> <agg_tps> <slot_tps> <accept> <o0_csv>;<o1_csv>;..."
+    //   C=1:    "<max_tokens> <ignore_eos:0|1> <id0,id1,...>"  (automatically reuses matching KV prefix!)
+    //           -> "RESULT <ttft_ms> <decode_tps> <accept> <cached_toks> <out_id0,out_id1,...>"
+    //   Stream: "STREAM <max_tokens> <ignore_eos:0|1> <id0,id1,...>" (live token chunks every ~31 ms!)
+    //           -> "CHUNK <id0,id1,...>" (repeated) then "DONE <ttft_ms> <decode_tps> <accept> <cached_toks>"
+    //   Batch:  "BATCH <max_tokens> <ignore_eos:0|1> <p0_csv>;<p1_csv>;..."
+    //           -> "BATCH_RESULT <C> <prefill_ms> <agg_tps> <slot_tps> <accept> <o0_csv>;<o1_csv>;..."
     if (worker_mode) {
         printf("READY\n");
         fflush(stdout);
@@ -94,16 +96,30 @@ int main(int argc, char** argv) {
                 }
                 printf("\n");
                 fflush(stdout);
+            } else if (first == "STREAM") {
+                int mt = 256, ie = 0;
+                std::string csv;
+                if (!(iss >> mt >> ie >> csv)) { printf("ERROR bad_stream_request\n"); fflush(stdout); continue; }
+                auto p = parse_ids(csv);
+                mg::GenStats st{};
+                auto cb = [](const uint32_t* toks, size_t n) {
+                    printf("CHUNK ");
+                    for (size_t i = 0; i < n; ++i) printf("%s%u", i ? "," : "", toks[i]);
+                    printf("\n");
+                    fflush(stdout);
+                };
+                engine.generate_greedy(p, mt, &st, ie != 0, cb, /*reuse_prefix=*/true);
+                printf("DONE %.2f %.2f %.2f %d\n", st.ttft_ms, st.decode_tps, st.mean_accept, st.cached_prefix_tokens);
+                fflush(stdout);
             } else {
                 int mt = std::atoi(first.c_str());
                 int ie = 0;
                 std::string csv;
                 if (!(iss >> ie >> csv)) { printf("ERROR bad_request\n"); fflush(stdout); continue; }
-                engine.reset();
                 auto p = parse_ids(csv);
                 mg::GenStats st{};
-                auto gen = engine.generate_greedy(p, mt, &st, ie != 0);
-                printf("RESULT %.2f %.2f %.2f ", st.ttft_ms, st.decode_tps, st.mean_accept);
+                auto gen = engine.generate_greedy(p, mt, &st, ie != 0, nullptr, /*reuse_prefix=*/true);
+                printf("RESULT %.2f %.2f %.2f %d ", st.ttft_ms, st.decode_tps, st.mean_accept, st.cached_prefix_tokens);
                 for (size_t i = 0; i < gen.size(); ++i) printf("%s%u", i ? "," : "", gen[i]);
                 printf("\n");
                 fflush(stdout);

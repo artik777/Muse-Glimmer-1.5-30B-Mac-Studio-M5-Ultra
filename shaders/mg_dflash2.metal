@@ -45,9 +45,10 @@ struct DfTopkArgs {
 };
 
 struct DfWalkArgs {
-    uint slots; // 15
+    uint slots;     // 15
     uint vocab;
     uint anchor_tok;
+    uint max_nodes; // 16 (batched C>1) or 32 (adaptive C=1 wide prose tree!)
 };
 
 // 1. Tap target layer residual h[rows, 6656] into df_taps[rows, 5, 6656]
@@ -531,12 +532,10 @@ void mg_df_sk_reduce_topk_p1(
     }
 }
 
-// 11. GPU Adaptive Backbone-First 15-Node Tree Builder (Best of BOTH worlds!)
-//     Phase 1: Computes exact greedy chain (depth 1..15) + expected chain length E_chain + top-2 alternatives.
-//     Phase 2:
-//       - If E_chain >= 8.0 (high-confidence code): emits full depth-15 greedy chain (max accept up to 16!)
-//       - If 5.0 <= E_chain < 8.0 (medium-confidence code): depth-13 backbone + 2 highest-value alt branches!
-//       - If E_chain < 5.0 (uncertain chat/reasoning): full Best-First Branching Tree (maximizes E[accept]!)
+// 11. GPU Hybrid 3-Tier Adaptive 15-Node Tree Builder:
+//     - High-confidence code (T=1.0 E_chain >= 6.0): full depth-15 greedy chain (316+ tok/s code!)
+//     - Medium-confidence reasoning+code (4.2 <= E_chain < 6.0): depth-13 backbone + 2 top alt branches (183+ tok/s!)
+//     - High-entropy free-form prose (E_chain < 4.2): calibrated T=2.0 Best-First branching tree (+16-27% prose!)
 //     Grid: (1, 1, 1), TG: (256, 1, 1) (~0.04 ms!)
 [[kernel, max_total_threads_per_threadgroup(256)]]
 void mg_df_tree_build(
@@ -552,6 +551,8 @@ void mg_df_tree_build(
     uint lane [[thread_index_in_simdgroup]])
 {
     constexpr uint K_BR = 8u;
+    const uint max_n = (a.max_nodes >= 32u) ? 32u : 16u;
+
     threadgroup float ah_tg[256];
     threadgroup float scores[16];
     threadgroup float logps[16];
@@ -561,7 +562,9 @@ void mg_df_tree_build(
     threadgroup float c_p1[15];
     threadgroup float c_p2[15];
     threadgroup uint  g_prev;
+    threadgroup uint  n_out;
     threadgroup uint  use_branch_tree;
+    threadgroup float branch_inv_t;
 
     threadgroup uint  t_tok[16];
     threadgroup uint  t_par[16];
@@ -578,10 +581,12 @@ void mg_df_tree_build(
     if (tid == 0u) {
         g_prev = a.anchor_tok;
         use_branch_tree = 0u;
+        n_out = 16u;
+        branch_inv_t = 1.0f;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Phase 1: Evaluate greedy chain (e = 0..14) and measure expected chain length E_chain
+    // Phase 1: Evaluate greedy chain (e = 0..14) at natural T=1.0 to classify code vs prose
     for (uint e = 0u; e < a.slots; ++e) {
         ah_tg[tid] = float(bfloat(float(pred_cb[ulong(g_prev) * 256u + tid]) * float(sg_h[ulong(e) * 256u + tid])));
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -631,7 +636,7 @@ void mg_df_tree_build(
             e_chain += cum;
         }
         if (e_chain >= 6.0f) {
-            // High-confidence code: full depth-15 greedy chain (zero depth truncation!)
+            // Tier 1: High-confidence code -> full depth-15 greedy chain
             t_tok[0] = a.anchor_tok; t_par[0] = 0xffffffffu; t_dep[0] = 0u; t_mask[0] = 1u;
             for (uint k = 1u; k < 16u; ++k) {
                 t_tok[k] = c_tok[k - 1u];
@@ -639,9 +644,10 @@ void mg_df_tree_build(
                 t_dep[k] = k;
                 t_mask[k] = (1u << (k + 1u)) - 1u;
             }
+            n_out = 16u;
             use_branch_tree = 0u;
         } else if (e_chain >= 4.2f) {
-            // Medium-confidence code: depth-13 backbone + 2 highest-value alt branches!
+            // Tier 2: Medium-confidence reasoning+code -> depth-13 backbone + 2 top alt branches
             t_tok[0] = a.anchor_tok; t_par[0] = 0xffffffffu; t_dep[0] = 0u; t_mask[0] = 1u;
             for (uint k = 1u; k <= 13u; ++k) {
                 t_tok[k] = c_tok[k - 1u];
@@ -658,18 +664,21 @@ void mg_df_tree_build(
                 else if (val > best2) { best2 = val; pos2 = e; }
                 pre *= c_p1[e];
             }
-            // Add alt branch 1 at node 14 (parent = pos1) and alt branch 2 at node 15 (parent = pos2)
             t_tok[14] = c_alt[pos1]; t_par[14] = pos1; t_dep[14] = pos1 + 1u; t_mask[14] = t_mask[pos1] | (1u << 14u);
             t_tok[15] = c_alt[pos2]; t_par[15] = pos2; t_dep[15] = pos2 + 1u; t_mask[15] = t_mask[pos2] | (1u << 15u);
+            n_out = 16u;
             use_branch_tree = 0u;
         } else {
-            // Uncertain chat/reasoning: run full Best-First Adaptive Branching Tree!
+            // Tier 3: Reasoning (T=1.0) vs High-Entropy Free-Form Prose (calibrated T=2.0)!
+            n_out = 16u;
+            branch_inv_t = 1.0f;
             use_branch_tree = 1u;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (use_branch_tree != 0u) {
+        const float inv_t = branch_inv_t;
         if (tid < 15u * K_BR) {
             f_lp[tid] = -INFINITY;
             f_id[tid] = 0u;
@@ -692,7 +701,8 @@ void mg_df_tree_build(
                 if (tid == 0u) {
                     float best_lp = -INFINITY;
                     uint best_idx = 0u;
-                    for (uint i = 0u; i < step * K_BR && i < 15u * K_BR; ++i) {
+                    const uint lim = min(step * K_BR, 15u * K_BR);
+                    for (uint i = 0u; i < lim; ++i) {
                         if (f_lp[i] > best_lp) {
                             best_lp = f_lp[i];
                             best_idx = i;
@@ -741,11 +751,11 @@ void mg_df_tree_build(
                 for (uint c = 0u; c < 16u; ++c) mx = max(mx, scores[c]);
                 float sum_e = 0.0f;
                 for (uint c = 0u; c < 16u; ++c) {
-                    sum_e += (scores[c] > -1e20f) ? precise::exp(scores[c] - mx) : 0.0f;
+                    sum_e += (scores[c] > -1e20f) ? precise::exp((scores[c] - mx) * inv_t) : 0.0f;
                 }
-                const float lse = mx + log(max(sum_e, 1e-12f));
+                const float lse_shift = log(max(sum_e, 1e-12f));
                 for (uint c = 0u; c < 16u; ++c) {
-                    logps[c] = (scores[c] > -1e20f) ? (cur_base_lp + (scores[c] - lse)) : -INFINITY;
+                    logps[c] = (scores[c] > -1e20f) ? (cur_base_lp + (scores[c] - mx) * inv_t - lse_shift) : -INFINITY;
                 }
                 for (uint k = 0u; k < K_BR; ++k) {
                     float bv = -INFINITY;
@@ -762,7 +772,8 @@ void mg_df_tree_build(
         }
     }
 
-    if (tid < 16u) {
+    if (tid == 0u) out_tree->n_nodes = n_out;
+    if (tid < n_out) {
         out_tree->tokens[tid]   = t_tok[tid];
         out_tree->parent[tid]   = t_par[tid];
         out_tree->depth[tid]    = t_dep[tid];

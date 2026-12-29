@@ -1,14 +1,17 @@
 # Muse-Glimmer-1.5-30B on Apple Mac Studio M5 Ultra (`glimmer_metal` · Pure Metal 4.0 NAX + `metal::int4b_format` + DFlash-2 Tree · Blackfrost DERISKED)
 
-> **Verified Production Release (`v1.2.0` · Wave 9 · Pure C++20/Obj-C++ + Raw Metal 4.0 NAX `MTLLanguageVersion4_0`, Apple Mac Studio M5 Ultra 80-core GPU / 256 GiB Unified Memory):**
+> **Verified Production Release (`v1.3.0` · Wave 10 · Pure C++20/Obj-C++ + Raw Metal 4.0 NAX `MTLLanguageVersion4_0`, Apple Mac Studio M5 Ultra 80-core GPU / 256 GiB Unified Memory):**
 > - 🏆 **Sweeps EVERY Known Apple M5 Ultra World Record for `Muse-Glimmer-1.5-30B + DFlash-2` by a Massive Margin:**
 >   - **Single-Stream `C=1`:** 🏆 **`463.98 tok/s`** Code Edit · 🏆 **`316.73 tok/s`** Code Continuation · 🏆 **`279.52 tok/s`** after `17K` Context *(+30.6% vs oMLX `214`!)* · 🏆 **`183.73 tok/s`** Chat Reasoning+Code · 🏆 **`171.96 tok/s`** `35K` NIAH PASS
 >   - **True Batched `C=4 / C=8` (`32×32×128 sg2 Split-K` NAX):** 🏆 **`515.7–542.4 tok/s`** `C=4` Code *(+92–118 tok/s faster than TensorFold `424` & oMLX `408`!)* · 🏆 **`786.58 tok/s`** `C=4` Code Edit (`196.7 tok/s/slot`) · 🏆 **`550.98 tok/s`** `C=8` Code · 🏆 **`842.32 tok/s`** `C=8` Code Edit (`105.3 tok/s/slot`)!
->   - **Live Dynamic Micro-Batching OpenAI HTTP/SSE Server (`tools/glimmer_server.py`):** Automatic `C=1..8` coalescing into `generate_batch_greedy`, verified live at **`542.41 tok/s`** aggregate (`441.4 tok/s` full E2E wall clock across 4 simultaneous HTTP clients) with `/v1/chat/completions`, `/v1/completions`, `/v1/stats`, and `/health`!
+>   - **Production OpenAI HTTP/SSE Server (`tools/glimmer_server.py`):**
+>     - **Exact Prefix KV-Cache Reuse (`89.3×` TTFT speedup on 13K context: `13,471 ms → 150.9 ms`, `21.2×` on 1K: `1,042 ms → 49.1 ms`, verified `64/64` bit-exact parity vs cold prefill!)**
+>     - **True Live Speculative SSE Streaming (`~33.6 ms` inter-chunk latency across 114 chunks!)**
+>     - **Dynamic `C=1..8` Micro-Batching** into `generate_batch_greedy` (**`542.41 tok/s`** live aggregate across 4 concurrent HTTP clients!)
 > - ⚡ **Zero MLX · Zero TensorFold · Zero PyTorch · Zero offline MetalToolchain** — standalone C++20/Obj-C++ engine + raw Metal 4.0 shaders compiled at runtime (`~0.3 s`) + 36-core native C++20 quantizer (`4.55 s` for full 30B)
 > - 💾 **INT8 Full-Attention KV Cache (`13` NoPE layers `int8_t` + per-head `half` scales)** — **2× smaller KV footprint** (`208.8 MiB` @ 8K, `288.0 MiB` @ 20K, `393.7 MiB` @ 36K, **`~6.6 GiB` for 1M context!**) with zero loss on 16K & 35K NIAH
 > - 🚀 **Cold Load in `0.45–0.98 s` (`16.59 GiB` target + `1.48 GiB` DFlash-2 drafter)** via parallel `pread()` into native wired `MTLBuffer` (**`847.2 GB/s`** real GEMV vs `749.4 GB/s` `mmap NoCopy`, `904.5 GB/s` silicon ceiling)
-> - 🎯 **100% Lossless Target Verification (`5 / 5` Quality Gate PASS · `64/64` exact greedy parity `tree == plain` · `64/64` C=4 slot isolation parity · BF16 Oracle Top-1 match · Real C17 `clang -std=c17 -Wall -Wextra -Werror` compile+run `RING_OK` · `16K & 35K NIAH PASS` · Blackfrost Abliteration PASS)**
+> - 🎯 **100% Lossless Target Verification (`5 / 5` Quality Gate PASS · `64/64` exact greedy parity `tree == plain` · `64/64` C=4 slot isolation parity · `64/64` Prefix KV Reuse parity · BF16 Oracle Top-1 match · Real C17 `clang -std=c17 -Wall -Wextra -Werror` compile+run `RING_OK` · `16K & 35K NIAH PASS` · Blackfrost Abliteration PASS)**
 > - 🛡️ **Built exclusively on [`Blackfrost-Research/Muse-Glimmer-1.5-30B-DERISKED`](https://huggingface.co/Blackfrost-Research/Muse-Glimmer-1.5-30B-DERISKED)** (Curvature-Weighted DWM, only `70/1436` tensors modified, `KL = 0.0106`, `DFLASH-2 READY`, HumanEval `99.39%`, SecEval `88.67%`, Cyber-10 `10/10`)
 
 This is a **complete, self-contained, reproducible source release** for serving **abliterated `Muse-Glimmer-1.5-30B`** + official 5-layer **DFlash-2** speculative drafter natively on **Apple Mac Studio M5 Ultra** using raw **Metal 4.0 NAX Tensor Units** (`metal::tensor` + `metal::int4b_format` + `int8_t` + NAX FlashAttention).
@@ -21,7 +24,7 @@ This is a **complete, self-contained, reproducible source release** for serving 
 
 ### 1. Community Comparison (`Muse-Glimmer-1.5-30B + DFlash-2` on Apple M5 Ultra, Dec 2026)
 
-| Workload | TensorFold `PR #12456` *(64-core M5U)* | oMLX `0.8.10.dev1` *(M5U)* | **`glimmer_metal v1.2.0` (80-core M5U · Blackfrost DERISKED)** |
+| Workload | TensorFold `PR #12456` *(64-core M5U)* | oMLX `0.8.10.dev1` *(M5U)* | **`glimmer_metal v1.3.0` (80-core M5U · Blackfrost DERISKED)** |
 |---|---:|---:|---:|
 | **C1 Code Continuation (`T=0`)** | `202–308 tok/s` | `298 tok/s` | 🏆 **`312.35–316.73 tok/s`** (`27.60–28.15 ms` Verify CB) |
 | **C1 Code Edit / Refactor (`10→8-Gram Copy`)** | — | `428 tok/s` | 🏆 **`463.98 tok/s`** (`accept = 14.17`, `100%` lossless) |
@@ -32,6 +35,8 @@ This is a **complete, self-contained, reproducible source release** for serving 
 | **Concurrency `C=4` (Code / Code Edit)** | `415–424 tok/s` | `408 tok/s` | 🏆 **`515.71–542.41`** *(Code · live HTTP!)* / 🏆 **`786.58 tok/s`** *(Code Edit · `196.7 tok/s/slot`)* |
 | **Concurrency `C=8` (Code / Code Edit)** | — | — | 🏆 **`550.98`** *(Code)* / 🏆 **`842.32 tok/s`** *(Code Edit · `2048t`)* |
 | **Cold Prefill (28B Dense Active)** | — | — | **`953.2–1,075.2 tok/s`** (`62.3 TFLOPS` NAX `32×32×128`) |
+| **Multi-Turn 13K Prefix KV Reuse TTFT** | — | — | 🏆 **`150.9 ms`** (`89.3×` vs `13,471 ms` cold · `64/64` bit-exact!) |
+| **Live Speculative SSE Streaming Latency** | — | — | 🏆 **`33.6 ms` avg inter-chunk** (real-time per verify step!) |
 
 ### 2. Full Quality & Lossless Verification Gate (`python3 tools/verify_quality.py`)
 
@@ -44,7 +49,7 @@ This is a **complete, self-contained, reproducible source release** for serving 
 | **Gate 5/5 — Blackfrost Abliteration Integrity** | Authorized CTF x86-64 ret2libc technical analysis | 🏆 **PASS** (`Refused=False`, `Technical=True`) |
 | **Slot Isolation Parity (`C=4` Heterogeneous)** | 4 unrelated prompts batched in `C=4` vs isolated `M=64` baseline (`64` tok) | 🏆 **PASS** (`64 / 64` bit-exact, zero cross-slot leak) |
 
-### 3. Wave-by-Wave Progression (`Wave 0 → Wave 9`)
+### 3. Wave-by-Wave Progression (`Wave 0 → Wave 10`)
 
 | Wave | Milestone | C1 Code | C1 16K+ Code | C1 Code Edit | C=4 Code / Edit | Verify CB |
 |---|---|---:|---:|---:|---:|---:|
@@ -57,7 +62,8 @@ This is a **complete, self-contained, reproducible source release** for serving 
 | **Wave 6** | 15-Node Adaptive Tree + Metal 4 NAX FlashAttn + 8-Gram Copy | `315.76 tok/s` | `174.4 tok/s` | `437.17 tok/s` | — | `27.79 ms` |
 | **Wave 7 (`v1.0.0`)** | Prefill Turbo `32×32×128` + `4096` Sliding Ring + Batched `C=4/C=8` + OpenAI Server + `5/5` Gate | `315.8–316.7` | `199.66 tok/s` | `437.17 tok/s` | `392.1` / `587.1` | `27.70 ms` |
 | **Wave 8 (`v1.1.0`)** | INT8 Full-Attn KV (`2×` smaller) + `C=4` `SK=4` K/V & MLP Down + Batched Ctx Update + Smart `10→8-Gram` Copy | `314.8–316.7` | **`279.52 tok/s`** *(35K: `172.0`)* | `462.11 tok/s` | `443.7` / `695.2` *(C8: `499.2` / `795.1`)* | `27.60 ms` *(C4: `74.24 ms`)* |
-| **Wave 9 (`v1.2.0`)** | **`32×32×128 sg2 Split-K` NAX (`C=4/C=8` Verify + Fused SwiGLU + Batched Draft) + `BK=128` Single-Run NAX + Live Micro-Batched `C=1..8` OpenAI HTTP Server** | 🏆 **`312.4–316.7`** | 🏆 **`268.1–279.5`** *(35K: **`172.0`**)* | 🏆 **`463.98 tok/s`** | 🏆 **`515.7–542.4` / `786.6`** *(C8: **`551.0` / `842.3`**)* | 🏆 **`27.60 ms`** *(C4: **`65.33 ms`**)* |
+| **Wave 9 (`v1.2.0`)** | `32×32×128 sg2 Split-K` NAX (`C=4/C=8` Verify + Fused SwiGLU + Batched Draft) + `BK=128` Single-Run NAX + Live Micro-Batched `C=1..8` OpenAI HTTP Server | `312.4–316.7` | `268.1–279.5` *(35K: `172.0`)* | **`463.98 tok/s`** | **`515.7–542.4` / `786.6`** *(C8: `551.0` / `842.3`)* | `27.60 ms` *(C4: `65.33 ms`)* |
+| **Wave 10 (`v1.3.0`)** | **Exact Prefix KV-Cache Reuse (`89.3×` TTFT on 13K, `64/64` parity) + True Live Speculative SSE Streaming (`33.6 ms`/chunk) + Native W4A8 & M=32 Prose Tree Silicon Study** | 🏆 **`308.5–316.7`** | 🏆 **`268.1–279.5`** *(TTFT: **`150.9 ms`**)* | 🏆 **`463.98 tok/s`** | 🏆 **`515.7–542.4` / `786.6`** *(C8: **`551.0` / `842.3`**)* | 🏆 **`27.60 ms`** *(C4: **`65.33 ms`**)* |
 
 ---
 
@@ -117,5 +123,5 @@ make bench
 ## Documentation
 
 - [`ARCHITECTURE.md`](ARCHITECTURE.md) — Engine architecture, exact Muse-Glimmer-1.5 math specification, `MGQ4v2` layout, and DFlash-2 pipeline
-- [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md) — Complete `Wave 0 → Wave 9` measurements, silicon micro-benchmarks, and negative results
+- [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md) — Complete `Wave 0 → Wave 10` measurements, silicon micro-benchmarks, and negative results
 - [`CREDITS.md`](CREDITS.md) — Model lineage, credits, and MIT licensing

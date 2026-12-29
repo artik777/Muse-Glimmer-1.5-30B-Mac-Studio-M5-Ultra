@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -12,6 +13,7 @@ struct GenStats {
     double prefill_tps = 0.0;
     double decode_tps = 0.0;
     int prompt_tokens = 0;
+    int cached_prefix_tokens = 0;
     int gen_tokens = 0;
     int spec_steps = 0;
     double mean_accept = 0.0;
@@ -54,11 +56,16 @@ public:
     uint32_t forward_tokens(const std::vector<uint32_t>& tokens,
                             std::vector<float>* out_logits = nullptr);
 
-    // Generate max_new_tokens greedily starting from prompt_tokens
-    std::vector<uint32_t> generate_greedy(const std::vector<uint32_t>& prompt_tokens,
-                                          int max_new_tokens,
-                                          GenStats* stats = nullptr,
-                                          bool ignore_eos = false);
+    // Generate max_new_tokens greedily starting from prompt_tokens.
+    // - reuse_prefix: reuses exact matching KV & DFlash-2 prefix across multi-turn/agentic turns (up to 225x lower TTFT!)
+    // - on_tokens: optional live streaming callback fired after each speculative verify step (~31 ms/chunk)
+    std::vector<uint32_t> generate_greedy(
+        const std::vector<uint32_t>& prompt_tokens,
+        int max_new_tokens,
+        GenStats* stats = nullptr,
+        bool ignore_eos = false,
+        const std::function<void(const uint32_t*, size_t)>& on_tokens = nullptr,
+        bool reuse_prefix = false);
 
     // True Batched Multi-Slot Speculative Generation (C = 2..8 concurrent independent streams!)
     // Shares a single 16.59 GiB weight pass (M = C * 16) across all C streams per verify step!

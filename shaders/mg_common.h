@@ -68,8 +68,8 @@ struct MgQkRopeArgs {
     uint kv_stride;      // max_ctx (full) or ring_size (sliding)
     uint ring_mask;      // 0 (full) or ring_size - 1 (sliding)
     float theta;         // 0.0f for NoPE (every 4th layer: 3,7,11,...,51), 500000.0f for RoPE
-    uint is_tree;        // 0 = linear sequential, 1 = 16-node tree (RoPE uses start_pos + tree_depth[r], KV stored at start_pos + r)
-    uint tree_depth[16];
+    uint is_tree;        // 0 = linear sequential, 1 = up to 32-node tree (RoPE uses start_pos + tree_depth[r], KV stored at start_pos + r)
+    uint tree_depth[32];
 };
 
 struct MgAttnArgs {
@@ -80,16 +80,18 @@ struct MgAttnArgs {
     uint window;         // 2048 for sliding, 0 for full
     uint splits;         // Split-K count across KV sequence
     float sm_scale;      // 1.0f / sqrt(128.0f) = 0.0883883476f (qk_scale already baked into Q)
-    uint is_tree;        // 0 = causal linear, 1 = tree ancestor mask over rows 0..15
-    uint tree_depth[16];
-    uint tree_mask[16];  // bit t set iff tree node t is an ancestor of tree node r (including r)
+    uint is_tree;        // 0 = causal linear, 1 = tree ancestor mask over rows 0..31
+    uint tree_depth[32];
+    uint tree_mask[32];  // bit t set iff tree node t is an ancestor of tree node r (including r)
 };
 
 struct MgTreeOut {
-    uint tokens[16];     // tokens[0] = anchor, tokens[1..15] = adaptive tree drafts
-    uint parent[16];     // parent[0] = 0xffffffff, parent[k] < k
-    uint depth[16];      // depth[0] = 0, depth[k] in 1..15
-    uint anc_mask[16];   // bitmask of ancestors including self
+    uint tokens[32];     // tokens[0] = anchor, tokens[1..n_nodes-1] = adaptive tree drafts
+    uint parent[32];     // parent[0] = 0xffffffff, parent[k] < k
+    uint depth[32];      // depth[0] = 0, depth[k] in 1..15
+    uint anc_mask[32];   // bitmask of ancestors including self (32 bits -> up to 32 nodes!)
+    uint n_nodes;        // 16 (high-confidence code / Prompt-Copy) or 32 (branching prose/chat tree!)
+    uint pad[3];
 };
 
 struct MgCompactArgs {
