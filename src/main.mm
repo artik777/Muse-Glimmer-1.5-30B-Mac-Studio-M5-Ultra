@@ -62,8 +62,11 @@ int main(int argc, char** argv) {
     if (!drafter_path.empty() && !engine.load_drafter(drafter_path)) return 1;
 
     // Persistent worker mode for zero-cold-start OpenAI HTTP/SSE server (tools/glimmer_server.py)
-    // Protocol: stdin line "<max_tokens> <ignore_eos:0|1> <id0,id1,...>"
-    //           stdout line "RESULT <ttft_ms> <decode_tps> <accept> <out_id0,out_id1,...>"
+    // Protocol:
+    //   C=1:   "<max_tokens> <ignore_eos:0|1> <id0,id1,...>"
+    //          -> "RESULT <ttft_ms> <decode_tps> <accept> <out_id0,out_id1,...>"
+    //   Batch: "BATCH <max_tokens> <ignore_eos:0|1> <p0_csv>;<p1_csv>;..."
+    //          -> "BATCH_RESULT <C> <prefill_ms> <agg_tps> <slot_tps> <accept> <o0_csv>;<o1_csv>;..."
     if (worker_mode) {
         printf("READY\n");
         fflush(stdout);
@@ -72,17 +75,39 @@ int main(int argc, char** argv) {
             if (line.empty()) continue;
             if (line == "QUIT") break;
             std::istringstream iss(line);
-            int mt = 256, ie = 0;
-            std::string csv;
-            if (!(iss >> mt >> ie >> csv)) { printf("ERROR bad_request\n"); fflush(stdout); continue; }
-            engine.reset();
-            auto p = parse_ids(csv);
-            mg::GenStats st{};
-            auto gen = engine.generate_greedy(p, mt, &st, ie != 0);
-            printf("RESULT %.2f %.2f %.2f ", st.ttft_ms, st.decode_tps, st.mean_accept);
-            for (size_t i = 0; i < gen.size(); ++i) printf("%s%u", i ? "," : "", gen[i]);
-            printf("\n");
-            fflush(stdout);
+            std::string first;
+            if (!(iss >> first)) { printf("ERROR bad_request\n"); fflush(stdout); continue; }
+            if (first == "BATCH") {
+                int mt = 256, ie = 0;
+                std::string semi_csv;
+                if (!(iss >> mt >> ie >> semi_csv)) { printf("ERROR bad_batch_request\n"); fflush(stdout); continue; }
+                auto prompts = parse_batch_ids(semi_csv, 1);
+                if (prompts.empty()) { printf("ERROR empty_batch\n"); fflush(stdout); continue; }
+                engine.reset();
+                mg::BatchStats bs{};
+                auto outs = engine.generate_batch_greedy(prompts, mt, &bs, ie != 0);
+                printf("BATCH_RESULT %d %.2f %.2f %.2f %.2f ",
+                       bs.concurrency, bs.prefill_ms, bs.agg_decode_tps, bs.per_slot_tps, bs.mean_accept_per_slot);
+                for (size_t s = 0; s < outs.size(); ++s) {
+                    if (s) printf(";");
+                    for (size_t i = 0; i < outs[s].size(); ++i) printf("%s%u", i ? "," : "", outs[s][i]);
+                }
+                printf("\n");
+                fflush(stdout);
+            } else {
+                int mt = std::atoi(first.c_str());
+                int ie = 0;
+                std::string csv;
+                if (!(iss >> ie >> csv)) { printf("ERROR bad_request\n"); fflush(stdout); continue; }
+                engine.reset();
+                auto p = parse_ids(csv);
+                mg::GenStats st{};
+                auto gen = engine.generate_greedy(p, mt, &st, ie != 0);
+                printf("RESULT %.2f %.2f %.2f ", st.ttft_ms, st.decode_tps, st.mean_accept);
+                for (size_t i = 0; i < gen.size(); ++i) printf("%s%u", i ? "," : "", gen[i]);
+                printf("\n");
+                fflush(stdout);
+            }
         }
         return 0;
     }

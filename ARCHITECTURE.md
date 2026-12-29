@@ -53,7 +53,7 @@ Single-file 256-byte aligned container produced by our 36-core native C++20 quan
 ## 5. Speculative Execution Pipeline (`DFlash-2` + Adaptive Tree + Multi-Slot `C=4/C=8`)
 
 1. **Verify Command Buffer (`M=16` for `C=1`, `M=16×C` for `C=2..8`, concurrent encoder):**
-   - Runs all 52 target layers over `[anchor, draft_1..draft_15]` using Split-K HW `int4b_format` / `int8_t` NAX (`16×64 SK=4/8/16` for `C=1`; `32×32×128 sg2` + `16×64 SK=4` on `K/V` & `MLP Down` for `C=4`), fused `mg_splitk_reduce_swiglu`, fused `mg_post_norm_add_pre_norm`, fused `mg_attn_reduce_gated`, and Metal 4 NAX `32×32` FlashAttention (`>= 512` ctx).
+   - Runs all 52 target layers over `[anchor, draft_1..draft_15]` using single-run `BK=128` HW `int4b_format` / `int8_t` NAX (`16×64×128 sg4` & `16×32×128 sg2` `SK=4/8/16` for `C=1`; **`32×32×128 sg2 Split-K` (`SK=4/8` for `C=4`, `SK=2/4` for `C=8`)** across `Q/Gate`, `O_proj`, `MLP Gate+Up` with fused `mg_splitk_reduce_swiglu`, and `MLP Down`, plus `16×64×128 SK=4` on `K/V`), fused `mg_post_norm_add_pre_norm`, fused `mg_attn_reduce_gated`, and Metal 4 NAX `32×32` FlashAttention (`>= 512` ctx).
    - Taps hidden states at `target_layer_ids = [1, 13, 25, 37, 49]` into `df_taps` (`5 × 6656`).
    - Computes target `lm_head` (`MGQ_I8_G128`) + fused `mg_splitk_reduce_argmax` (`C=1`) or `32×32×128` + `mg_softcap_argmax` (`C>1`).
 2. **Exact Lossless Tree Walk + Smart `10→8-Gram` Prompt-Copy (CPU):**
@@ -86,7 +86,7 @@ Single-file 256-byte aligned container produced by our 36-core native C++20 quan
 ├── tools/
 │   ├── quantize_mgq.cpp      # 36-core native C++20 MGQ4v2 quantizer (4.55 s)
 │   ├── run_prompt.py         # Chat-template & tokenizer wrapper
-│   ├── glimmer_server.py     # Zero-cold-start OpenAI-compatible HTTP/SSE server
+│   ├── glimmer_server.py     # Dynamic micro-batching (C=1..8) OpenAI HTTP/SSE server (/v1/chat/completions, /v1/completions, /v1/stats)
 │   └── verify_quality.py     # 5-gate Blackfrost quality, parity, C17 compile & 16K NIAH suite
 ├── bench/                    # Apple M5 Ultra Metal 4 silicon, NAX & C=4 breakdown micro-benchmarks
 └── docs/
