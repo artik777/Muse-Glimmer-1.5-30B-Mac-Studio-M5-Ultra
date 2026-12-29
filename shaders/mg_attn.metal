@@ -26,11 +26,12 @@ void mg_attn_gqa16_split(
     const uint sp  = tg.z;
     if (kvh >= MG_KV_HEADS || r >= a.rows || sp >= a.splits) return;
 
-    const uint q_pos = a.start_pos + r;
+    const uint q_pos = a.is_tree ? (a.start_pos + a.tree_depth[r]) : (a.start_pos + r);
     const bool is_sliding = (a.ring_mask != 0u);
     const uint k_min = (is_sliding && (q_pos + 1u) > a.window) ? (q_pos + 1u - a.window) : 0u;
-    const uint k_end = q_pos + 1u;
+    const uint k_end = a.is_tree ? (a.start_pos + a.rows) : (q_pos + 1u);
     const uint total_k = k_end - k_min;
+    const uint r_mask = a.is_tree ? a.tree_mask[r] : 0xffffffffu;
 
     const uint chunk = (total_k + a.splits - 1u) / a.splits;
     const uint sp_start = k_min + sp * chunk;
@@ -66,7 +67,9 @@ void mg_attn_gqa16_split(
     }
 
     // Stream K and V ONCE for all 4 Q heads in this simdgroup (and L1-shared across all 4 simdgroups = 16 Q heads!)
-    for (uint kp = sp_start; kp < sp_end; ++kp) {
+    constexpr float LOG2E = 1.4426950408889634f;
+    const uint past_end = a.is_tree ? min(sp_end, a.start_pos) : sp_end;
+    for (uint kp = sp_start; kp < past_end; ++kp) {
         const uint cpos = is_sliding ? (kp & a.ring_mask) : kp;
         const ulong kv_off = (ulong(cpos) * MG_KV_HEADS + kvh) * MG_HEAD_DIM + (lane << 2);
         const float4 kv = mg_load_bf16x4(k_cache + kv_off);
@@ -76,11 +79,33 @@ void mg_attn_gqa16_split(
         for (uint i = 0u; i < 4u; ++i) {
             const float score = simd_sum(dot(qv[i], kv));
             const float m_new = max(mv[i], score);
-            const float alpha = precise::exp(mv[i] - m_new);
-            const float p     = precise::exp(score - m_new);
+            const float alpha = fast::exp2((mv[i] - m_new) * LOG2E);
+            const float p     = fast::exp2((score - m_new) * LOG2E);
             ov[i] = ov[i] * alpha + vv * p;
             lv[i] = lv[i] * alpha + p;
             mv[i] = m_new;
+        }
+    }
+    if (a.is_tree && sp_end > a.start_pos) {
+        const uint t_start = max(sp_start, a.start_pos);
+        for (uint kp = t_start; kp < sp_end; ++kp) {
+            const uint tr = kp - a.start_pos;
+            if (((r_mask >> tr) & 1u) == 0u) continue;
+            const uint cpos = is_sliding ? (kp & a.ring_mask) : kp;
+            const ulong kv_off = (ulong(cpos) * MG_KV_HEADS + kvh) * MG_HEAD_DIM + (lane << 2);
+            const float4 kv = mg_load_bf16x4(k_cache + kv_off);
+            const float4 vv = mg_load_bf16x4(v_cache + kv_off);
+
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 4u; ++i) {
+                const float score = simd_sum(dot(qv[i], kv));
+                const float m_new = max(mv[i], score);
+                const float alpha = fast::exp2((mv[i] - m_new) * LOG2E);
+                const float p     = fast::exp2((score - m_new) * LOG2E);
+                ov[i] = ov[i] * alpha + vv * p;
+                lv[i] = lv[i] * alpha + p;
+                mv[i] = m_new;
+            }
         }
     }
 
@@ -183,3 +208,424 @@ void mg_attn_reduce_gated(
     device uint2* dst = reinterpret_cast<device uint2*>(out + off);
     dst[lane] = mg_pack_bf16x4((o_tot * inv_l) * sg);
 }
+
+#if __METAL_VERSION__ >= 400
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+
+// -----------------------------------------------------------------------------
+// 4. Metal 4 NAX Split-K FlashAttention for GQA=16 (M<=16 Tree Verify & Long Context!)
+//    Grid: (MG_KV_HEADS=2, 8 /* 2 Q-heads/TG */, splits), TG: (128, 1, 1)
+//    Shares every 32-token K/V tile across 32 queries (32x less DRAM KV reads!)
+//    128-thread parallel softmax (4 threads/row via simd_shuffle_xor, 100% ALU util!)
+// -----------------------------------------------------------------------------
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void mg_attn_nax_gqa16_split(
+    device const bfloat* q [[buffer(0)]],
+    device const bfloat* k_cache [[buffer(1)]],
+    device const bfloat* v_cache [[buffer(2)]],
+    device float* part_o [[buffer(3)]],
+    device float* part_m [[buffer(4)]],
+    device float* part_l [[buffer(5)]],
+    constant MgAttnArgs& a [[buffer(6)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    using namespace mpp::tensor_ops;
+    const uint kvh = tg.x;
+    const uint qg  = tg.y;
+    const uint sp  = tg.z;
+    if (kvh >= MG_KV_HEADS || qg >= 8u || sp >= a.splits) return;
+
+    const uint h0 = kvh * MG_GQA_RATIO + qg * 2u;
+    const uint M = min(a.rows, 16u);
+    const bool is_sliding = (a.ring_mask != 0u);
+    const uint max_qpos = a.is_tree ? (a.start_pos + 15u) : (a.start_pos + M - 1u);
+    const uint k_min_all = (is_sliding && (a.start_pos + 1u) > a.window) ? (a.start_pos + 1u - a.window) : 0u;
+    const uint k_end_all = a.is_tree ? (a.start_pos + M) : (max_qpos + 1u);
+    const uint total_k = (k_end_all > k_min_all) ? (k_end_all - k_min_all) : 0u;
+
+    const uint chunk = (total_k + a.splits - 1u) / a.splits;
+    const uint sp_start = k_min_all + sp * chunk;
+    const uint sp_end   = min(sp_start + chunk, k_end_all);
+
+    if (sp_start >= sp_end) {
+        if (tid < 32u) {
+            const uint r = tid & 15u;
+            const uint hi = tid >> 4;
+            if (r < M) {
+                const ulong idx = (ulong(r) * MG_HEADS + (h0 + hi)) * a.splits + sp;
+                part_m[idx] = -INFINITY;
+                part_l[idx] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    threadgroup bfloat smQ[32 * 128];
+    threadgroup bfloat smKV[32 * 128];
+    threadgroup float  smS[32 * 32];
+    threadgroup bfloat smP[32 * 32];
+    threadgroup float  row_m[32];
+    threadgroup float  row_l[32];
+    threadgroup float  row_alpha[32];
+
+    for (uint i = tid; i < 32u * 32u; i += 128u) {
+        const uint qr = i >> 5;
+        const uint d4 = i & 31u;
+        const uint r  = qr & 15u;
+        const uint hi = qr >> 4;
+        float4 qv = float4(0.0f);
+        if (r < M) {
+            qv = mg_load_bf16x4(q + (ulong(r) * MG_HEADS + (h0 + hi)) * MG_HEAD_DIM + (d4 << 2)) * a.sm_scale;
+        }
+        smQ[qr * 128u + (d4 << 2) + 0u] = bfloat(qv.x);
+        smQ[qr * 128u + (d4 << 2) + 1u] = bfloat(qv.y);
+        smQ[qr * 128u + (d4 << 2) + 2u] = bfloat(qv.z);
+        smQ[qr * 128u + (d4 << 2) + 3u] = bfloat(qv.w);
+    }
+    if (tid < 32u) {
+        row_m[tid] = -INFINITY;
+        row_l[tid] = 0.0f;
+        row_alpha[tid] = 1.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    auto tQ  = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>(smQ,  dextents<int32_t, 2>(128, 32));
+    auto tKV = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>(smKV, dextents<int32_t, 2>(128, 32));
+    auto tP  = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>(smP,  dextents<int32_t, 2>(32,  32));
+    auto tS  = tensor<threadgroup float,  dextents<int32_t, 2>, tensor_inline>(smS,  dextents<int32_t, 2>(32,  32));
+
+    constexpr auto dQK = matmul2d_descriptor(32, 32, 128, false, true,  false, matmul2d_descriptor::mode::multiply);
+    constexpr auto dPV = matmul2d_descriptor(32, 128, 32, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<dQK, execution_simdgroups<4>> opQK;
+    matmul2d<dPV, execution_simdgroups<4>> opPV;
+
+    auto sP0 = tP.slice<32, 32>(0, 0);
+    auto sV0 = tKV.slice<128, 32>(0, 0);
+    auto accO = opPV.get_destination_cooperative_tensor<decltype(sP0), decltype(sV0), float>();
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < accO.get_capacity(); ++i)
+        if (accO.is_valid_element(i)) accO[i] = 0.0f;
+
+    constexpr float LOG2E = 1.4426950408889634f;
+    const uint qr  = tid >> 2;  // 0..31
+    const uint sub = tid & 3u;  // 0..3 (each thread handles 8 cols of the 32-col score row)
+    const uint r_me = qr & 15u;
+    const uint q_pos_me = a.is_tree ? (a.start_pos + a.tree_depth[r_me]) : (a.start_pos + r_me);
+    const uint k_min_me = (is_sliding && (q_pos_me + 1u) > a.window) ? (q_pos_me + 1u - a.window) : 0u;
+    const uint r_mask_me = a.is_tree ? a.tree_mask[r_me] : 0xffffffffu;
+
+    for (uint kb = sp_start; kb < sp_end; kb += 32u) {
+        const uint klen = min(32u, sp_end - kb);
+
+        for (uint i = tid; i < 32u * 32u; i += 128u) {
+            const uint j  = i >> 5;
+            const uint d4 = i & 31u;
+            uint2 v = uint2(0u);
+            if (j < klen) {
+                const uint kp = kb + j;
+                const uint cpos = is_sliding ? (kp & a.ring_mask) : kp;
+                const ulong koff = (ulong(cpos) * MG_KV_HEADS + kvh) * MG_HEAD_DIM + (d4 << 2);
+                v = *reinterpret_cast<device const uint2*>(k_cache + koff);
+            }
+            *reinterpret_cast<threadgroup uint2*>(smKV + j * 128u + (d4 << 2)) = v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        auto sQ = tQ.slice<128, 32>(0, 0);
+        auto sK = tKV.slice<128, 32>(0, 0);
+        auto sS = tS.slice<32, 32>(0, 0);
+        opQK.run(sQ, sK, sS);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 128-thread parallel softmax (4 threads per row via 2 simd_shuffle_xor!)
+        {
+            float vals[8];
+            float bm = -INFINITY;
+            const uint j0 = sub * 8u;
+            #pragma clang loop unroll(full)
+            for (uint k = 0u; k < 8u; ++k) {
+                const uint j = j0 + k;
+                float sc = -INFINITY;
+                if (j < klen && r_me < M) {
+                    const uint kp = kb + j;
+                    bool ok = (kp >= k_min_me);
+                    if (ok) {
+                        if (a.is_tree) {
+                            if (kp >= a.start_pos) ok = (((r_mask_me >> (kp - a.start_pos)) & 1u) != 0u);
+                        } else {
+                            ok = (kp <= q_pos_me);
+                        }
+                    }
+                    if (ok) sc = smS[qr * 32u + j];
+                }
+                vals[k] = sc;
+                bm = max(bm, sc);
+            }
+            bm = max(bm, simd_shuffle_xor(bm, 1));
+            bm = max(bm, simd_shuffle_xor(bm, 2));
+
+            const float m_old = row_m[qr];
+            const float m_new = max(m_old, bm);
+            const float alpha = (m_old == -INFINITY) ? 0.0f : fast::exp2((m_old - m_new) * LOG2E);
+            float bl = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint k = 0u; k < 8u; ++k) {
+                const float p = (vals[k] > -1e30f) ? fast::exp2((vals[k] - m_new) * LOG2E) : 0.0f;
+                smP[qr * 32u + j0 + k] = bfloat(p);
+                bl += p;
+            }
+            bl += simd_shuffle_xor(bl, 1);
+            bl += simd_shuffle_xor(bl, 2);
+            if (sub == 0u) {
+                row_m[qr] = m_new;
+                row_l[qr] = row_l[qr] * alpha + bl;
+                row_alpha[qr] = alpha;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint i = tid; i < 32u * 32u; i += 128u) {
+            const uint j  = i >> 5;
+            const uint d4 = i & 31u;
+            uint2 v = uint2(0u);
+            if (j < klen) {
+                const uint kp = kb + j;
+                const uint cpos = is_sliding ? (kp & a.ring_mask) : kp;
+                const ulong voff = (ulong(cpos) * MG_KV_HEADS + kvh) * MG_HEAD_DIM + (d4 << 2);
+                v = *reinterpret_cast<device const uint2*>(v_cache + voff);
+            }
+            *reinterpret_cast<threadgroup uint2*>(smKV + j * 128u + (d4 << 2)) = v;
+        }
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < accO.get_capacity(); ++i) {
+            if (accO.is_valid_element(i)) {
+                auto idx = accO.get_multidimensional_index(i);
+                accO[i] *= row_alpha[idx[1]];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        auto sP = tP.slice<32, 32>(0, 0);
+        auto sV = tKV.slice<128, 32>(0, 0);
+        opPV.run(sP, sV, accO);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (tid < 32u) {
+        const uint r  = tid & 15u;
+        const uint hi = tid >> 4;
+        if (r < M) {
+            const ulong idx = (ulong(r) * MG_HEADS + (h0 + hi)) * a.splits + sp;
+            part_m[idx] = row_m[tid];
+            part_l[idx] = row_l[tid];
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < accO.get_capacity(); ++i) {
+        if (accO.is_valid_element(i)) {
+            auto idx = accO.get_multidimensional_index(i);
+            const uint d  = uint(idx[0]);
+            const uint qr_i = uint(idx[1]);
+            const uint r  = qr_i & 15u;
+            const uint hi = qr_i >> 4;
+            if (r < M) {
+                const ulong oidx = (ulong(r) * MG_HEADS + (h0 + hi)) * a.splits + sp;
+                part_o[oidx * MG_HEAD_DIM + d] = accO[i];
+            }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 5. FUSED Metal 4 NAX FlashAttention + Sigmoid Gate for Causal Prefill (M >= 16)!
+//    Grid: (MG_KV_HEADS=2, 8 /* 2 Q-heads/TG */, (rows + 15) / 16), TG: (128, 1, 1)
+//    Zero Split-K partial buffers, zero reduce pass, 32x less KV reads, causal early-exit!
+// -----------------------------------------------------------------------------
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void mg_attn_nax_prefill_gated(
+    device const bfloat* q [[buffer(0)]],
+    device const bfloat* k_cache [[buffer(1)]],
+    device const bfloat* v_cache [[buffer(2)]],
+    device const bfloat* gate [[buffer(3)]],
+    device bfloat* out [[buffer(4)]],
+    constant MgAttnArgs& a [[buffer(5)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    using namespace mpp::tensor_ops;
+    const uint kvh = tg.x;
+    const uint qg  = tg.y;
+    const uint r0  = tg.z * 16u;
+    if (kvh >= MG_KV_HEADS || qg >= 8u || r0 >= a.rows) return;
+
+    const uint h0 = kvh * MG_GQA_RATIO + qg * 2u;
+    const uint M = min(16u, a.rows - r0);
+    const bool is_sliding = (a.ring_mask != 0u);
+    const uint min_qpos = a.start_pos + r0;
+    const uint max_qpos = a.start_pos + r0 + M - 1u;
+    const uint k_min_all = (is_sliding && (min_qpos + 1u) > a.window) ? (min_qpos + 1u - a.window) : 0u;
+    const uint k_end_all = max_qpos + 1u;
+
+    threadgroup bfloat smQ[32 * 128];
+    threadgroup bfloat smKV[32 * 128];
+    threadgroup float  smS[32 * 32];
+    threadgroup bfloat smP[32 * 32];
+    threadgroup float  row_m[32];
+    threadgroup float  row_l[32];
+    threadgroup float  row_alpha[32];
+
+    for (uint i = tid; i < 32u * 32u; i += 128u) {
+        const uint qr = i >> 5;
+        const uint d4 = i & 31u;
+        const uint r  = qr & 15u;
+        const uint hi = qr >> 4;
+        float4 qv = float4(0.0f);
+        if (r < M) {
+            qv = mg_load_bf16x4(q + (ulong(r0 + r) * MG_HEADS + (h0 + hi)) * MG_HEAD_DIM + (d4 << 2)) * a.sm_scale;
+        }
+        smQ[qr * 128u + (d4 << 2) + 0u] = bfloat(qv.x);
+        smQ[qr * 128u + (d4 << 2) + 1u] = bfloat(qv.y);
+        smQ[qr * 128u + (d4 << 2) + 2u] = bfloat(qv.z);
+        smQ[qr * 128u + (d4 << 2) + 3u] = bfloat(qv.w);
+    }
+    if (tid < 32u) {
+        row_m[tid] = -INFINITY;
+        row_l[tid] = 0.0f;
+        row_alpha[tid] = 1.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    auto tQ  = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>(smQ,  dextents<int32_t, 2>(128, 32));
+    auto tKV = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>(smKV, dextents<int32_t, 2>(128, 32));
+    auto tP  = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>(smP,  dextents<int32_t, 2>(32,  32));
+    auto tS  = tensor<threadgroup float,  dextents<int32_t, 2>, tensor_inline>(smS,  dextents<int32_t, 2>(32,  32));
+
+    constexpr auto dQK = matmul2d_descriptor(32, 32, 128, false, true,  false, matmul2d_descriptor::mode::multiply);
+    constexpr auto dPV = matmul2d_descriptor(32, 128, 32, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<dQK, execution_simdgroups<4>> opQK;
+    matmul2d<dPV, execution_simdgroups<4>> opPV;
+
+    auto sP0 = tP.slice<32, 32>(0, 0);
+    auto sV0 = tKV.slice<128, 32>(0, 0);
+    auto accO = opPV.get_destination_cooperative_tensor<decltype(sP0), decltype(sV0), float>();
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < accO.get_capacity(); ++i)
+        if (accO.is_valid_element(i)) accO[i] = 0.0f;
+
+    constexpr float LOG2E = 1.4426950408889634f;
+    const uint qr  = tid >> 2;
+    const uint sub = tid & 3u;
+    const uint r_me = qr & 15u;
+    const uint q_pos_me = a.start_pos + r0 + r_me;
+    const uint k_min_me = (is_sliding && (q_pos_me + 1u) > a.window) ? (q_pos_me + 1u - a.window) : 0u;
+
+    for (uint kb = k_min_all; kb < k_end_all; kb += 32u) {
+        const uint klen = min(32u, k_end_all - kb);
+
+        for (uint i = tid; i < 32u * 32u; i += 128u) {
+            const uint j  = i >> 5;
+            const uint d4 = i & 31u;
+            uint2 v = uint2(0u);
+            if (j < klen) {
+                const uint kp = kb + j;
+                const uint cpos = is_sliding ? (kp & a.ring_mask) : kp;
+                const ulong koff = (ulong(cpos) * MG_KV_HEADS + kvh) * MG_HEAD_DIM + (d4 << 2);
+                v = *reinterpret_cast<device const uint2*>(k_cache + koff);
+            }
+            *reinterpret_cast<threadgroup uint2*>(smKV + j * 128u + (d4 << 2)) = v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        auto sQ = tQ.slice<128, 32>(0, 0);
+        auto sK = tKV.slice<128, 32>(0, 0);
+        auto sS = tS.slice<32, 32>(0, 0);
+        opQK.run(sQ, sK, sS);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        {
+            float vals[8];
+            float bm = -INFINITY;
+            const uint j0 = sub * 8u;
+            #pragma clang loop unroll(full)
+            for (uint k = 0u; k < 8u; ++k) {
+                const uint j = j0 + k;
+                float sc = -INFINITY;
+                if (j < klen && r_me < M) {
+                    const uint kp = kb + j;
+                    if (kp >= k_min_me && kp <= q_pos_me) sc = smS[qr * 32u + j];
+                }
+                vals[k] = sc;
+                bm = max(bm, sc);
+            }
+            bm = max(bm, simd_shuffle_xor(bm, 1));
+            bm = max(bm, simd_shuffle_xor(bm, 2));
+
+            const float m_old = row_m[qr];
+            const float m_new = max(m_old, bm);
+            const float alpha = (m_old == -INFINITY) ? 0.0f : fast::exp2((m_old - m_new) * LOG2E);
+            float bl = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint k = 0u; k < 8u; ++k) {
+                const float p = (vals[k] > -1e30f) ? fast::exp2((vals[k] - m_new) * LOG2E) : 0.0f;
+                smP[qr * 32u + j0 + k] = bfloat(p);
+                bl += p;
+            }
+            bl += simd_shuffle_xor(bl, 1);
+            bl += simd_shuffle_xor(bl, 2);
+            if (sub == 0u) {
+                row_m[qr] = m_new;
+                row_l[qr] = row_l[qr] * alpha + bl;
+                row_alpha[qr] = alpha;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint i = tid; i < 32u * 32u; i += 128u) {
+            const uint j  = i >> 5;
+            const uint d4 = i & 31u;
+            uint2 v = uint2(0u);
+            if (j < klen) {
+                const uint kp = kb + j;
+                const uint cpos = is_sliding ? (kp & a.ring_mask) : kp;
+                const ulong voff = (ulong(cpos) * MG_KV_HEADS + kvh) * MG_HEAD_DIM + (d4 << 2);
+                v = *reinterpret_cast<device const uint2*>(v_cache + voff);
+            }
+            *reinterpret_cast<threadgroup uint2*>(smKV + j * 128u + (d4 << 2)) = v;
+        }
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < accO.get_capacity(); ++i) {
+            if (accO.is_valid_element(i)) {
+                auto idx = accO.get_multidimensional_index(i);
+                accO[i] *= row_alpha[idx[1]];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        auto sP = tP.slice<32, 32>(0, 0);
+        auto sV = tKV.slice<128, 32>(0, 0);
+        opPV.run(sP, sV, accO);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Finalize: normalize by row_l and apply fused sigmoid(gate) directly into out!
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < accO.get_capacity(); ++i) {
+        if (accO.is_valid_element(i)) {
+            auto idx = accO.get_multidimensional_index(i);
+            const uint d  = uint(idx[0]);
+            const uint qr_i = uint(idx[1]);
+            const uint r  = qr_i & 15u;
+            const uint hi = qr_i >> 4;
+            if (r < M) {
+                const float inv_l = (row_l[qr_i] > 0.0f) ? (1.0f / row_l[qr_i]) : 0.0f;
+                const ulong off = (ulong(r0 + r) * MG_HEADS + (h0 + hi)) * MG_HEAD_DIM + d;
+                const float gv = float(gate[off]);
+                const float sg = 1.0f / (1.0f + precise::exp(-gv));
+                out[off] = bfloat((accO[i] * inv_l) * sg);
+            }
+        }
+    }
+}
+#endif

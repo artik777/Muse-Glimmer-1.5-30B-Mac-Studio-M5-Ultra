@@ -790,6 +790,54 @@ void mg_splitk_reduce_swiglu(
         mg_silu(gb.w) * ub.w));
 }
 
+// 2x lower DRAM bandwidth BF16-partial Split-K reductions (cuts ~1.7 GB/step across 52 layers!)
+[[kernel]]
+void mg_splitk_reduce_bf16_p16(
+    device const uint2* partial [[buffer(0)]],
+    device uint2* out_bf16 [[buffer(1)]],
+    constant MgGemmArgs& a [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    const ulong total4 = (ulong(a.M) * a.N) >> 2;
+    if (gid >= total4) return;
+    uint2 u0 = partial[gid];
+    float4 acc = float4(float2(as_type<bfloat2>(u0.x)), float2(as_type<bfloat2>(u0.y)));
+    for (uint sp = 1u; sp < a.split_k; ++sp) {
+        uint2 us = partial[ulong(sp) * total4 + gid];
+        acc += float4(float2(as_type<bfloat2>(us.x)), float2(as_type<bfloat2>(us.y)));
+    }
+    out_bf16[gid] = mg_pack_bf16x4(acc);
+}
+
+[[kernel]]
+void mg_splitk_reduce_swiglu_p16(
+    device const uint2* part_gate [[buffer(0)]],
+    device const uint2* part_up [[buffer(1)]],
+    device uint2* out_act [[buffer(2)]],
+    constant MgGemmArgs& a [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+    const ulong total4 = (ulong(a.M) * a.N) >> 2;
+    if (gid >= total4) return;
+    uint2 g0 = part_gate[gid];
+    uint2 u0 = part_up[gid];
+    float4 g = float4(float2(as_type<bfloat2>(g0.x)), float2(as_type<bfloat2>(g0.y)));
+    float4 u = float4(float2(as_type<bfloat2>(u0.x)), float2(as_type<bfloat2>(u0.y)));
+    for (uint sp = 1u; sp < a.split_k; ++sp) {
+        uint2 gs = part_gate[ulong(sp) * total4 + gid];
+        uint2 us = part_up[ulong(sp) * total4 + gid];
+        g += float4(float2(as_type<bfloat2>(gs.x)), float2(as_type<bfloat2>(gs.y)));
+        u += float4(float2(as_type<bfloat2>(us.x)), float2(as_type<bfloat2>(us.y)));
+    }
+    float4 gb = float4(float(bfloat(g.x)), float(bfloat(g.y)), float(bfloat(g.z)), float(bfloat(g.w)));
+    float4 ub = float4(float(bfloat(u.x)), float(bfloat(u.y)), float(bfloat(u.z)), float(bfloat(u.w)));
+    out_act[gid] = mg_pack_bf16x4(float4(
+        mg_silu(gb.x) * ub.x,
+        mg_silu(gb.y) * ub.y,
+        mg_silu(gb.z) * ub.z,
+        mg_silu(gb.w) * ub.w));
+}
+
 // -----------------------------------------------------------------------------
 // 6. MGQ_I4_G128: Zero-SRAM, Zero-Barrier Hardware metal::int4b_format NAX!
 //    4.125 bpw, signed [-8..+7], transposed half scales [K/128, N] -> 806.5 GB/s!
@@ -964,6 +1012,72 @@ void mg_i4_g128_hw_nax_16x64_sk(
 }
 
 [[kernel, max_total_threads_per_threadgroup(128)]]
+void mg_i4_g128_hw_nax_16x64_sk_p16(
+    device bfloat* A [[buffer(0)]],
+    device uchar* W_q4 [[buffer(1)]],
+    device const half* W_sc_T [[buffer(2)]],
+    device bfloat* partial [[buffer(3)]], // [SK, M, N] bfloat (2x less DRAM traffic!)
+    constant MgGemmArgs& a [[buffer(4)]],
+    uint3 tg [[threadgroup_position_in_grid]])
+{
+    using namespace mpp::tensor_ops;
+    const int n0 = int(tg.x) * 64;
+    const int m0 = int(tg.y) * 16;
+    const int sp = int(tg.z);
+    if (m0 >= int(a.M) || n0 >= int(a.N)) return;
+
+    const uint G = a.K >> 7;
+    const uint g_per_sp = (G + a.split_k - 1u) / a.split_k;
+    const uint g0 = uint(sp) * g_per_sp;
+    const uint g1 = min(G, g0 + g_per_sp);
+
+    auto tA = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(A, dextents<int32_t, 2>(int32_t(a.K), int32_t(a.M)));
+    auto tB = tensor<device int4b_format, dextents<int32_t, 2>, tensor_inline>(W_q4, dextents<int32_t, 2>(int32_t(a.K), int32_t(a.N)));
+
+    constexpr auto desc0 = matmul2d_descriptor(16, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply);
+    constexpr auto desc1 = matmul2d_descriptor(16, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc0, execution_simdgroups<4>> op0;
+    matmul2d<desc1, execution_simdgroups<4>> op1;
+
+    auto sA0 = tA.slice<64, 16>(0, m0);
+    auto sB0 = tB.slice<64, 64>(0, n0);
+    auto accTile = op0.get_destination_cooperative_tensor<decltype(sA0), decltype(sB0), float>();
+    auto gTile   = op0.get_destination_cooperative_tensor<decltype(sA0), decltype(sB0), float>();
+
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < accTile.get_capacity(); ++i)
+        if (accTile.is_valid_element(i)) accTile[i] = 0.0f;
+
+    for (uint g = g0; g < g1; ++g) {
+        int k = int(g << 7);
+        auto sA_a = tA.slice<64, 16>(k, m0);
+        auto sB_a = tB.slice<64, 64>(k, n0);
+        op0.run(sA_a, sB_a, gTile);
+        auto sA_b = tA.slice<64, 16>(k + 64, m0);
+        auto sB_b = tB.slice<64, 64>(k + 64, n0);
+        op1.run(sA_b, sB_b, gTile);
+
+        device const half* sc_row = W_sc_T + ulong(g) * a.N + uint(n0);
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < accTile.get_capacity(); ++i) {
+            if (accTile.is_valid_element(i)) {
+                auto idx = accTile.get_multidimensional_index(i);
+                accTile[i] = fma(gTile[i], float(sc_row[idx[0]]), accTile[i]);
+            }
+        }
+    }
+
+    device bfloat* dst = partial + ulong(sp) * a.M * a.N;
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < accTile.get_capacity(); ++i) {
+        if (accTile.is_valid_element(i)) {
+            auto idx = accTile.get_multidimensional_index(i);
+            dst[ulong(m0 + idx[1]) * a.N + (n0 + idx[0])] = bfloat(accTile[i]);
+        }
+    }
+}
+
+[[kernel, max_total_threads_per_threadgroup(128)]]
 void mg_i4_g128_hw_nax_64x64(
     device bfloat* A [[buffer(0)]],
     device uchar* W_q4 [[buffer(1)]],
@@ -974,19 +1088,19 @@ void mg_i4_g128_hw_nax_64x64(
 {
     using namespace mpp::tensor_ops;
     const int n0 = int(tg.x) * 64;
-    const int m0 = int(tg.y) * 64;
+    const int m0 = int(tg.y) * 32;
     if (m0 >= int(a.M) || n0 >= int(a.N)) return;
     const uint G = a.K >> 7;
 
     auto tA = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(A, dextents<int32_t, 2>(int32_t(a.K), int32_t(a.M)));
     auto tB = tensor<device int4b_format, dextents<int32_t, 2>, tensor_inline>(W_q4, dextents<int32_t, 2>(int32_t(a.K), int32_t(a.N)));
 
-    constexpr auto desc0 = matmul2d_descriptor(64, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply);
-    constexpr auto desc1 = matmul2d_descriptor(64, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto desc0 = matmul2d_descriptor(32, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply);
+    constexpr auto desc1 = matmul2d_descriptor(32, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc0, execution_simdgroups<4>> op0;
     matmul2d<desc1, execution_simdgroups<4>> op1;
 
-    auto sA0 = tA.slice<64, 64>(0, m0);
+    auto sA0 = tA.slice<64, 32>(0, m0);
     auto sB0 = tB.slice<64, 64>(0, n0);
     auto accTile = op0.get_destination_cooperative_tensor<decltype(sA0), decltype(sB0), float>();
     auto gTile   = op0.get_destination_cooperative_tensor<decltype(sA0), decltype(sB0), float>();
@@ -997,10 +1111,10 @@ void mg_i4_g128_hw_nax_64x64(
 
     for (uint g = 0u; g < G; ++g) {
         int k = int(g << 7);
-        auto sA_a = tA.slice<64, 64>(k, m0);
+        auto sA_a = tA.slice<64, 32>(k, m0);
         auto sB_a = tB.slice<64, 64>(k, n0);
         op0.run(sA_a, sB_a, gTile);
-        auto sA_b = tA.slice<64, 64>(k + 64, m0);
+        auto sA_b = tA.slice<64, 32>(k + 64, m0);
         auto sB_b = tB.slice<64, 64>(k + 64, n0);
         op1.run(sA_b, sB_b, gTile);
 
@@ -1185,6 +1299,72 @@ void mg_i8_g128_hw_nax_16x64_sk(
 }
 
 [[kernel, max_total_threads_per_threadgroup(128)]]
+void mg_i8_g128_hw_nax_16x64_sk_p16(
+    device bfloat* A [[buffer(0)]],
+    device int8_t* W_i8 [[buffer(1)]],
+    device const half* W_sc_T [[buffer(2)]],
+    device bfloat* partial [[buffer(3)]], // [SK, M, N] bfloat
+    constant MgGemmArgs& a [[buffer(4)]],
+    uint3 tg [[threadgroup_position_in_grid]])
+{
+    using namespace mpp::tensor_ops;
+    const int n0 = int(tg.x) * 64;
+    const int m0 = int(tg.y) * 16;
+    const int sp = int(tg.z);
+    if (m0 >= int(a.M) || n0 >= int(a.N)) return;
+
+    const uint G = a.K >> 7;
+    const uint g_per_sp = (G + a.split_k - 1u) / a.split_k;
+    const uint g0 = uint(sp) * g_per_sp;
+    const uint g1 = min(G, g0 + g_per_sp);
+
+    auto tA = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(A, dextents<int32_t, 2>(int32_t(a.K), int32_t(a.M)));
+    auto tB = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(W_i8, dextents<int32_t, 2>(int32_t(a.K), int32_t(a.N)));
+
+    constexpr auto desc0 = matmul2d_descriptor(16, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply);
+    constexpr auto desc1 = matmul2d_descriptor(16, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc0, execution_simdgroups<4>> op0;
+    matmul2d<desc1, execution_simdgroups<4>> op1;
+
+    auto sA0 = tA.slice<64, 16>(0, m0);
+    auto sB0 = tB.slice<64, 64>(0, n0);
+    auto accTile = op0.get_destination_cooperative_tensor<decltype(sA0), decltype(sB0), float>();
+    auto gTile   = op0.get_destination_cooperative_tensor<decltype(sA0), decltype(sB0), float>();
+
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < accTile.get_capacity(); ++i)
+        if (accTile.is_valid_element(i)) accTile[i] = 0.0f;
+
+    for (uint g = g0; g < g1; ++g) {
+        int k = int(g << 7);
+        auto sA_a = tA.slice<64, 16>(k, m0);
+        auto sB_a = tB.slice<64, 64>(k, n0);
+        op0.run(sA_a, sB_a, gTile);
+        auto sA_b = tA.slice<64, 16>(k + 64, m0);
+        auto sB_b = tB.slice<64, 64>(k + 64, n0);
+        op1.run(sA_b, sB_b, gTile);
+
+        device const half* sc_row = W_sc_T + ulong(g) * a.N + uint(n0);
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < accTile.get_capacity(); ++i) {
+            if (accTile.is_valid_element(i)) {
+                auto idx = accTile.get_multidimensional_index(i);
+                accTile[i] = fma(gTile[i], float(sc_row[idx[0]]), accTile[i]);
+            }
+        }
+    }
+
+    device bfloat* dst = partial + ulong(sp) * a.M * a.N;
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < accTile.get_capacity(); ++i) {
+        if (accTile.is_valid_element(i)) {
+            auto idx = accTile.get_multidimensional_index(i);
+            dst[ulong(m0 + idx[1]) * a.N + (n0 + idx[0])] = bfloat(accTile[i]);
+        }
+    }
+}
+
+[[kernel, max_total_threads_per_threadgroup(128)]]
 void mg_i8_g128_hw_nax_64x64(
     device bfloat* A [[buffer(0)]],
     device int8_t* W_i8 [[buffer(1)]],
@@ -1195,19 +1375,19 @@ void mg_i8_g128_hw_nax_64x64(
 {
     using namespace mpp::tensor_ops;
     const int n0 = int(tg.x) * 64;
-    const int m0 = int(tg.y) * 64;
+    const int m0 = int(tg.y) * 32;
     if (m0 >= int(a.M) || n0 >= int(a.N)) return;
     const uint G = a.K >> 7;
 
     auto tA = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(A, dextents<int32_t, 2>(int32_t(a.K), int32_t(a.M)));
     auto tB = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(W_i8, dextents<int32_t, 2>(int32_t(a.K), int32_t(a.N)));
 
-    constexpr auto desc0 = matmul2d_descriptor(64, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply);
-    constexpr auto desc1 = matmul2d_descriptor(64, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto desc0 = matmul2d_descriptor(32, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply);
+    constexpr auto desc1 = matmul2d_descriptor(32, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc0, execution_simdgroups<4>> op0;
     matmul2d<desc1, execution_simdgroups<4>> op1;
 
-    auto sA0 = tA.slice<64, 64>(0, m0);
+    auto sA0 = tA.slice<64, 32>(0, m0);
     auto sB0 = tB.slice<64, 64>(0, n0);
     auto accTile = op0.get_destination_cooperative_tensor<decltype(sA0), decltype(sB0), float>();
     auto gTile   = op0.get_destination_cooperative_tensor<decltype(sA0), decltype(sB0), float>();
@@ -1218,10 +1398,10 @@ void mg_i8_g128_hw_nax_64x64(
 
     for (uint g = 0u; g < G; ++g) {
         int k = int(g << 7);
-        auto sA_a = tA.slice<64, 64>(k, m0);
+        auto sA_a = tA.slice<64, 32>(k, m0);
         auto sB_a = tB.slice<64, 64>(k, n0);
         op0.run(sA_a, sB_a, gTile);
-        auto sA_b = tA.slice<64, 64>(k + 64, m0);
+        auto sA_b = tA.slice<64, 32>(k + 64, m0);
         auto sB_b = tB.slice<64, 64>(k + 64, n0);
         op1.run(sA_b, sB_b, gTile);
 

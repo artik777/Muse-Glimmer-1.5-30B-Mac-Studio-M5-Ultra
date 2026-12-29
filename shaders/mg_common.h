@@ -65,9 +65,11 @@ struct MgNormArgs {
 struct MgQkRopeArgs {
     uint rows;
     uint start_pos;
-    uint kv_stride;   // max_ctx (full) or ring_size (sliding)
-    uint ring_mask;   // 0 (full) or ring_size - 1 (sliding)
-    float theta;      // 0.0f for NoPE (every 4th layer: 3,7,11,...,51), 500000.0f for RoPE
+    uint kv_stride;      // max_ctx (full) or ring_size (sliding)
+    uint ring_mask;      // 0 (full) or ring_size - 1 (sliding)
+    float theta;         // 0.0f for NoPE (every 4th layer: 3,7,11,...,51), 500000.0f for RoPE
+    uint is_tree;        // 0 = linear sequential, 1 = 16-node tree (RoPE uses start_pos + tree_depth[r], KV stored at start_pos + r)
+    uint tree_depth[16];
 };
 
 struct MgAttnArgs {
@@ -75,9 +77,27 @@ struct MgAttnArgs {
     uint start_pos;
     uint kv_stride;
     uint ring_mask;
-    uint window;      // 2048 for sliding, 0 for full
-    uint splits;      // Split-K count across KV sequence
-    float sm_scale;   // 1.0f / sqrt(128.0f) = 0.0883883476f (qk_scale already baked into Q)
+    uint window;         // 2048 for sliding, 0 for full
+    uint splits;         // Split-K count across KV sequence
+    float sm_scale;      // 1.0f / sqrt(128.0f) = 0.0883883476f (qk_scale already baked into Q)
+    uint is_tree;        // 0 = causal linear, 1 = tree ancestor mask over rows 0..15
+    uint tree_depth[16];
+    uint tree_mask[16];  // bit t set iff tree node t is an ancestor of tree node r (including r)
+};
+
+struct MgTreeOut {
+    uint tokens[16];     // tokens[0] = anchor, tokens[1..15] = adaptive tree drafts
+    uint parent[16];     // parent[0] = 0xffffffff, parent[k] < k
+    uint depth[16];      // depth[0] = 0, depth[k] in 1..15
+    uint anc_mask[16];   // bitmask of ancestors including self
+};
+
+struct MgCompactArgs {
+    uint n_commit;
+    uint pos0;
+    uint ring_mask;
+    uint pad;
+    uint win_rows[16];   // strictly increasing: win_rows[i] >= i
 };
 
 struct MgSoftcapArgs {

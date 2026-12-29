@@ -171,7 +171,8 @@ void mg_qk_norm_rope_kv(
     if (r >= a.rows || h >= (MG_HEADS + MG_KV_HEADS)) return;
 
     const uint half_d = MG_HEAD_DIM >> 1; // 64
-    const uint pos = a.start_pos + r;
+    const uint kv_pos   = a.start_pos + r;
+    const uint rope_pos = a.is_tree ? (a.start_pos + a.tree_depth[r]) : kv_pos;
     const bool is_q = (h < MG_HEADS);
 
     float x0, x1;
@@ -197,7 +198,7 @@ void mg_qk_norm_rope_kv(
 
     if (a.theta > 0.0f) {
         const float inv_freq = exp2((-float(2u * tid) / float(MG_HEAD_DIM)) * log2(a.theta));
-        const float ang = float(pos) * inv_freq;
+        const float ang = float(rope_pos) * inv_freq;
         const float c = precise::cos(ang);
         const float s = precise::sin(ang);
         const float ry0 = y0 * c - y1 * s;
@@ -212,13 +213,37 @@ void mg_qk_norm_rope_kv(
         qh[tid + half_d] = bfloat(y1);
     } else {
         const uint kvh = h - MG_HEADS;
-        const uint cpos = (a.ring_mask != 0u) ? (pos & a.ring_mask) : pos;
+        const uint cpos = (a.ring_mask != 0u) ? (kv_pos & a.ring_mask) : kv_pos;
         const ulong dst_off = (ulong(cpos) * MG_KV_HEADS + kvh) * MG_HEAD_DIM;
         k_cache[dst_off + tid] = bfloat(y0);
         k_cache[dst_off + tid + half_d] = bfloat(y1);
         device const bfloat* vh = v_in + (ulong(r) * MG_KV_HEADS + kvh) * MG_HEAD_DIM;
         v_cache[dst_off + tid] = vh[tid];
         v_cache[dst_off + tid + half_d] = vh[tid + half_d];
+    }
+}
+
+// 4b. Compact winning tree path in a single layer's KV cache (win_rows[i] >= i, safe in-place left-to-right!)
+//     Grid: (1, 1, 1), TG: (256, 1, 1) -> each thread copies 1 element of MG_KV_DIM=256 for K and V
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void mg_compact_kv_layer(
+    device bfloat* k_cache [[buffer(0)]],
+    device bfloat* v_cache [[buffer(1)]],
+    constant MgCompactArgs& a [[buffer(2)]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    if (tid >= MG_KV_DIM) return;
+    for (uint i = 0u; i < a.n_commit; ++i) {
+        const uint src_r = a.win_rows[i];
+        if (src_r != i) {
+            const uint dp = a.pos0 + i;
+            const uint sp = a.pos0 + src_r;
+            const uint dcp = (a.ring_mask != 0u) ? (dp & a.ring_mask) : dp;
+            const uint scp = (a.ring_mask != 0u) ? (sp & a.ring_mask) : sp;
+            k_cache[ulong(dcp) * MG_KV_DIM + tid] = k_cache[ulong(scp) * MG_KV_DIM + tid];
+            v_cache[ulong(dcp) * MG_KV_DIM + tid] = v_cache[ulong(scp) * MG_KV_DIM + tid];
+        }
+        threadgroup_barrier(mem_flags::mem_device);
     }
 }
 

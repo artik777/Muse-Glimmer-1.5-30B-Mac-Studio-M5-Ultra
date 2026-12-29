@@ -454,3 +454,335 @@ void mg_df_walk(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
+
+// 10. FUSED Split-K LM_head_draft Reduce + Chunk Top-16 Pass 1!
+//     Eliminates 12.9 MB df_logits write + 12.9 MB df_logits read + 1 barrier on EVERY Draft CB!
+//     Grid: (chunks=64, rows=15, 1), TG: (256, 1, 1)
+struct DfSkTopkArgs {
+    uint vocab;
+    uint rows;      // 15 (draft slots 0..14)
+    uint chunks;    // 64
+    uint split_k;   // 2
+    uint M_stride;  // 16 (padded rows in buf_sk_part)
+};
+
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void mg_df_sk_reduce_topk_p1(
+    device const float* partial [[buffer(0)]], // [SK, 16, vocab]
+    device float* p1_v [[buffer(1)]],
+    device uint* p1_i [[buffer(2)]],
+    constant DfSkTopkArgs& a [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float sg_v[8];
+    threadgroup uint sg_i[8];
+    const uint ch = tg.x;
+    const uint r = tg.y;
+    if (ch >= a.chunks || r >= a.rows) return;
+
+    const uint chunk_sz = (a.vocab + a.chunks - 1u) / a.chunks;
+    const uint v_lo = ch * chunk_sz;
+    const uint v_hi = min(v_lo + chunk_sz, a.vocab);
+    const ulong sp_stride = ulong(a.M_stride) * a.vocab;
+    const ulong row_base  = ulong(r) * a.vocab;
+
+    float lv[16];
+    uint li[16];
+    uint cnt = 0u;
+    for (uint v = v_lo + tid; v < v_hi && cnt < 16u; v += 256u) {
+        float acc = 0.0f;
+        for (uint sp = 0u; sp < a.split_k; ++sp) {
+            acc += partial[ulong(sp) * sp_stride + row_base + v];
+        }
+        lv[cnt] = acc;
+        li[cnt] = v;
+        cnt++;
+    }
+
+    const ulong out_base = (ulong(r) * a.chunks + ch) * DF_TOPK_K;
+    for (uint m = 0u; m < DF_TOPK_K; ++m) {
+        float bv = -INFINITY;
+        uint bi = 0xffffffffu;
+        uint bp = 0u;
+        for (uint c = 0u; c < cnt; ++c) {
+            if (lv[c] > bv || (lv[c] == bv && li[c] < bi)) { bv = lv[c]; bi = li[c]; bp = c; }
+        }
+        const float sm = simd_max(bv);
+        const uint si = simd_min(bv == sm ? bi : 0xffffffffu);
+        if (lane == 0u) { sg_v[sg] = sm; sg_i[sg] = si; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            const float v = (lane < 8u) ? sg_v[lane] : -INFINITY;
+            const uint id = (lane < 8u) ? sg_i[lane] : 0xffffffffu;
+            const float gm = simd_max(v);
+            const uint gi = simd_min(v == gm ? id : 0xffffffffu);
+            if (lane == 0u) {
+                sg_v[0] = gm; sg_i[0] = gi;
+                p1_v[out_base + m] = gm;
+                p1_i[out_base + m] = gi;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (cnt > 0u && bi == sg_i[0]) lv[bp] = -INFINITY;
+    }
+}
+
+// 11. GPU Adaptive Backbone-First 15-Node Tree Builder (Best of BOTH worlds!)
+//     Phase 1: Computes exact greedy chain (depth 1..15) + expected chain length E_chain + top-2 alternatives.
+//     Phase 2:
+//       - If E_chain >= 8.0 (high-confidence code): emits full depth-15 greedy chain (max accept up to 16!)
+//       - If 5.0 <= E_chain < 8.0 (medium-confidence code): depth-13 backbone + 2 highest-value alt branches!
+//       - If E_chain < 5.0 (uncertain chat/reasoning): full Best-First Branching Tree (maximizes E[accept]!)
+//     Grid: (1, 1, 1), TG: (256, 1, 1) (~0.04 ms!)
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void mg_df_tree_build(
+    device const float* uv [[buffer(0)]],
+    device const uint* ui [[buffer(1)]],
+    device const bfloat* sg_h [[buffer(2)]],
+    device const bfloat* pred_cb [[buffer(3)]],
+    device const bfloat* succ_cb [[buffer(4)]],
+    device MgTreeOut* out_tree [[buffer(5)]],
+    constant DfWalkArgs& a [[buffer(6)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    constexpr uint K_BR = 8u;
+    threadgroup float ah_tg[256];
+    threadgroup float scores[16];
+    threadgroup float logps[16];
+
+    threadgroup uint  c_tok[15];
+    threadgroup uint  c_alt[15];
+    threadgroup float c_p1[15];
+    threadgroup float c_p2[15];
+    threadgroup uint  g_prev;
+    threadgroup uint  use_branch_tree;
+
+    threadgroup uint  t_tok[16];
+    threadgroup uint  t_par[16];
+    threadgroup uint  t_dep[16];
+    threadgroup uint  t_mask[16];
+    threadgroup float t_logp[16];
+    threadgroup float f_lp[15 * K_BR];
+    threadgroup uint  f_id[15 * K_BR];
+    threadgroup uint  cur_node;
+    threadgroup uint  cur_slot;
+    threadgroup uint  cur_tok;
+    threadgroup float cur_base_lp;
+
+    if (tid == 0u) {
+        g_prev = a.anchor_tok;
+        use_branch_tree = 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Phase 1: Evaluate greedy chain (e = 0..14) and measure expected chain length E_chain
+    for (uint e = 0u; e < a.slots; ++e) {
+        ah_tg[tid] = float(bfloat(float(pred_cb[ulong(g_prev) * 256u + tid]) * float(sg_h[ulong(e) * 256u + tid])));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const ulong row_off = ulong(e) * DF_TOPK_K;
+        #pragma clang loop unroll(full)
+        for (uint ci = 0u; ci < 2u; ++ci) {
+            const uint c = sg * 2u + ci;
+            const uint cand = min(ui[row_off + c], a.vocab - 1u);
+            device const bfloat* brow = succ_cb + ulong(cand) * 256u + lane * 8u;
+            const float4 b0 = mg_load_bf16x4(brow);
+            const float4 b1 = mg_load_bf16x4(brow + 4u);
+            const float4 a0 = float4(ah_tg[lane*8u], ah_tg[lane*8u+1u], ah_tg[lane*8u+2u], ah_tg[lane*8u+3u]);
+            const float4 a1 = float4(ah_tg[lane*8u+4u], ah_tg[lane*8u+5u], ah_tg[lane*8u+6u], ah_tg[lane*8u+7u]);
+            const float pair = simd_sum(dot(a0, b0) + dot(a1, b1));
+            if (lane == 0u) scores[c] = (ui[row_off + c] < a.vocab) ? (uv[row_off + c] + pair) : -INFINITY;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid == 0u) {
+            float mx = -INFINITY;
+            uint b1 = 0u, b2 = 1u;
+            float s1 = -INFINITY, s2 = -INFINITY;
+            for (uint c = 0u; c < 16u; ++c) {
+                float sc = scores[c];
+                mx = max(mx, sc);
+                if (sc > s1) { s2 = s1; b2 = b1; s1 = sc; b1 = c; }
+                else if (sc > s2) { s2 = sc; b2 = c; }
+            }
+            float sum_e = 0.0f;
+            for (uint c = 0u; c < 16u; ++c) sum_e += (scores[c] > -1e20f) ? precise::exp(scores[c] - mx) : 0.0f;
+            float inv_s = 1.0f / max(sum_e, 1e-12f);
+            c_tok[e] = ui[row_off + b1];
+            c_alt[e] = ui[row_off + b2];
+            c_p1[e]  = precise::exp(s1 - mx) * inv_s;
+            c_p2[e]  = (s2 > -1e20f) ? (precise::exp(s2 - mx) * inv_s) : 0.0f;
+            g_prev = c_tok[e];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (tid == 0u) {
+        float e_chain = 0.0f;
+        float cum = 1.0f;
+        for (uint e = 0u; e < a.slots; ++e) {
+            cum *= c_p1[e];
+            e_chain += cum;
+        }
+        if (e_chain >= 6.0f) {
+            // High-confidence code: full depth-15 greedy chain (zero depth truncation!)
+            t_tok[0] = a.anchor_tok; t_par[0] = 0xffffffffu; t_dep[0] = 0u; t_mask[0] = 1u;
+            for (uint k = 1u; k < 16u; ++k) {
+                t_tok[k] = c_tok[k - 1u];
+                t_par[k] = k - 1u;
+                t_dep[k] = k;
+                t_mask[k] = (1u << (k + 1u)) - 1u;
+            }
+            use_branch_tree = 0u;
+        } else if (e_chain >= 4.2f) {
+            // Medium-confidence code: depth-13 backbone + 2 highest-value alt branches!
+            t_tok[0] = a.anchor_tok; t_par[0] = 0xffffffffu; t_dep[0] = 0u; t_mask[0] = 1u;
+            for (uint k = 1u; k <= 13u; ++k) {
+                t_tok[k] = c_tok[k - 1u];
+                t_par[k] = k - 1u;
+                t_dep[k] = k;
+                t_mask[k] = (1u << (k + 1u)) - 1u;
+            }
+            float best1 = -1.0f, best2 = -1.0f;
+            uint pos1 = 0u, pos2 = 1u;
+            float pre = 1.0f;
+            for (uint e = 0u; e < 13u; ++e) {
+                float val = pre * c_p2[e];
+                if (val > best1) { best2 = best1; pos2 = pos1; best1 = val; pos1 = e; }
+                else if (val > best2) { best2 = val; pos2 = e; }
+                pre *= c_p1[e];
+            }
+            // Add alt branch 1 at node 14 (parent = pos1) and alt branch 2 at node 15 (parent = pos2)
+            t_tok[14] = c_alt[pos1]; t_par[14] = pos1; t_dep[14] = pos1 + 1u; t_mask[14] = t_mask[pos1] | (1u << 14u);
+            t_tok[15] = c_alt[pos2]; t_par[15] = pos2; t_dep[15] = pos2 + 1u; t_mask[15] = t_mask[pos2] | (1u << 15u);
+            use_branch_tree = 0u;
+        } else {
+            // Uncertain chat/reasoning: run full Best-First Adaptive Branching Tree!
+            use_branch_tree = 1u;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (use_branch_tree != 0u) {
+        if (tid < 15u * K_BR) {
+            f_lp[tid] = -INFINITY;
+            f_id[tid] = 0u;
+        }
+        if (tid == 0u) {
+            t_tok[0] = a.anchor_tok;
+            t_par[0] = 0xffffffffu;
+            t_dep[0] = 0u;
+            t_mask[0] = 1u;
+            t_logp[0] = 0.0f;
+            cur_node = 0u;
+            cur_slot = 0u;
+            cur_tok = a.anchor_tok;
+            cur_base_lp = 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint step = 0u; step < 16u; ++step) {
+            if (step > 0u) {
+                if (tid == 0u) {
+                    float best_lp = -INFINITY;
+                    uint best_idx = 0u;
+                    for (uint i = 0u; i < step * K_BR && i < 15u * K_BR; ++i) {
+                        if (f_lp[i] > best_lp) {
+                            best_lp = f_lp[i];
+                            best_idx = i;
+                        }
+                    }
+                    const uint p = best_idx / K_BR;
+                    const uint tok = f_id[best_idx];
+                    f_lp[best_idx] = -INFINITY;
+
+                    t_tok[step]  = tok;
+                    t_par[step]  = p;
+                    t_dep[step]  = t_dep[p] + 1u;
+                    t_mask[step] = t_mask[p] | (1u << step);
+                    t_logp[step] = best_lp;
+
+                    cur_node    = step;
+                    cur_slot    = t_dep[step];
+                    cur_tok     = tok;
+                    cur_base_lp = best_lp;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (step == 15u || cur_slot >= a.slots) continue;
+            }
+
+            const uint e = cur_slot;
+            ah_tg[tid] = float(bfloat(float(pred_cb[ulong(cur_tok) * 256u + tid]) * float(sg_h[ulong(e) * 256u + tid])));
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const ulong row_off = ulong(e) * DF_TOPK_K;
+            #pragma clang loop unroll(full)
+            for (uint ci = 0u; ci < 2u; ++ci) {
+                const uint c = sg * 2u + ci;
+                const uint cand = min(ui[row_off + c], a.vocab - 1u);
+                device const bfloat* brow = succ_cb + ulong(cand) * 256u + lane * 8u;
+                const float4 b0 = mg_load_bf16x4(brow);
+                const float4 b1 = mg_load_bf16x4(brow + 4u);
+                const float4 a0 = float4(ah_tg[lane*8u], ah_tg[lane*8u+1u], ah_tg[lane*8u+2u], ah_tg[lane*8u+3u]);
+                const float4 a1 = float4(ah_tg[lane*8u+4u], ah_tg[lane*8u+5u], ah_tg[lane*8u+6u], ah_tg[lane*8u+7u]);
+                const float pair = simd_sum(dot(a0, b0) + dot(a1, b1));
+                if (lane == 0u) scores[c] = (ui[row_off + c] < a.vocab) ? (uv[row_off + c] + pair) : -INFINITY;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (tid == 0u) {
+                float mx = -INFINITY;
+                for (uint c = 0u; c < 16u; ++c) mx = max(mx, scores[c]);
+                float sum_e = 0.0f;
+                for (uint c = 0u; c < 16u; ++c) {
+                    sum_e += (scores[c] > -1e20f) ? precise::exp(scores[c] - mx) : 0.0f;
+                }
+                const float lse = mx + log(max(sum_e, 1e-12f));
+                for (uint c = 0u; c < 16u; ++c) {
+                    logps[c] = (scores[c] > -1e20f) ? (cur_base_lp + (scores[c] - lse)) : -INFINITY;
+                }
+                for (uint k = 0u; k < K_BR; ++k) {
+                    float bv = -INFINITY;
+                    uint bc = 0u;
+                    for (uint c = 0u; c < 16u; ++c) {
+                        if (logps[c] > bv) { bv = logps[c]; bc = c; }
+                    }
+                    f_lp[cur_node * K_BR + k] = bv;
+                    f_id[cur_node * K_BR + k] = ui[row_off + bc];
+                    logps[bc] = -INFINITY;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    if (tid < 16u) {
+        out_tree->tokens[tid]   = t_tok[tid];
+        out_tree->parent[tid]   = t_par[tid];
+        out_tree->depth[tid]    = t_dep[tid];
+        out_tree->anc_mask[tid] = t_mask[tid];
+    }
+}
+
+// 12. Compact winning tree rows inside df_taps [16, 5 * MG_HIDDEN] in-place (win_rows[i] >= i)
+//     Grid: ((5*MG_HIDDEN/4 + 255) / 256, 1, 1), TG: (256, 1, 1)
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void mg_compact_df_taps(
+    device uint2* taps4 [[buffer(0)]], // [16, (5*MG_HIDDEN)/4]
+    constant MgCompactArgs& a [[buffer(1)]],
+    uint gid [[thread_position_in_grid]])
+{
+    constexpr uint stride4 = (5u * MG_HIDDEN) >> 2; // 8320
+    if (gid >= stride4) return;
+    for (uint i = 0u; i < a.n_commit; ++i) {
+        const uint src_r = a.win_rows[i];
+        if (src_r != i) {
+            taps4[ulong(i) * stride4 + gid] = taps4[ulong(src_r) * stride4 + gid];
+        }
+    }
+}
