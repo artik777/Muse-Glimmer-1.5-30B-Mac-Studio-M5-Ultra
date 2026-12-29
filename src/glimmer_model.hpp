@@ -17,6 +17,19 @@ struct GenStats {
     double mean_accept = 0.0;
 };
 
+struct BatchStats {
+    int concurrency = 0;
+    int total_prompt_tokens = 0;
+    int total_gen_tokens = 0;
+    double prefill_ms = 0.0;
+    double prefill_tps = 0.0;
+    double decode_ms = 0.0;
+    double agg_decode_tps = 0.0;
+    double per_slot_tps = 0.0;
+    int spec_steps = 0;
+    double mean_accept_per_slot = 0.0;
+};
+
 class GlimmerEngine {
 public:
     GlimmerEngine();
@@ -46,6 +59,14 @@ public:
                                           int max_new_tokens,
                                           GenStats* stats = nullptr,
                                           bool ignore_eos = false);
+
+    // True Batched Multi-Slot Speculative Generation (C = 2..8 concurrent independent streams!)
+    // Shares a single 16.59 GiB weight pass (M = C * 16) across all C streams per verify step!
+    std::vector<std::vector<uint32_t>> generate_batch_greedy(
+        const std::vector<std::vector<uint32_t>>& prompts,
+        int max_new_tokens,
+        BatchStats* stats = nullptr,
+        bool ignore_eos = false);
 
     uint32_t current_pos() const;
 

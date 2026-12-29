@@ -1,6 +1,8 @@
 #include "glimmer_model.hpp"
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <iostream>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -15,15 +17,31 @@ static std::vector<uint32_t> parse_ids(const std::string& s) {
     return ids;
 }
 
+static std::vector<std::vector<uint32_t>> parse_batch_ids(const std::string& s, int repeat_c) {
+    std::vector<std::vector<uint32_t>> out;
+    std::stringstream ss(s);
+    std::string seg;
+    while (std::getline(ss, seg, ';')) {
+        if (!seg.empty()) out.push_back(parse_ids(seg));
+    }
+    if (out.size() == 1 && repeat_c > 1) {
+        auto first = out[0];
+        for (int i = 1; i < repeat_c; ++i) out.push_back(first);
+    }
+    return out;
+}
+
 int main(int argc, char** argv) {
     std::string model_dir = "models/Muse-Glimmer-1.5-30B-DERISKED-MGQ4v2.bin";
     std::string drafter_path = "";
     std::string shader_dir = "shaders";
     std::string ids_str = "200000";
     int max_tokens = 32;
+    int batch_c = 1;
     uint32_t max_ctx = 8192;
     bool ignore_eos = false;
     bool dump_top5 = false;
+    bool worker_mode = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -32,21 +50,64 @@ int main(int argc, char** argv) {
         else if (a == "--shaders" && i + 1 < argc) shader_dir = argv[++i];
         else if (a == "--ids" && i + 1 < argc) ids_str = argv[++i];
         else if (a == "--max-tokens" && i + 1 < argc) max_tokens = std::atoi(argv[++i]);
+        else if (a == "--batch" && i + 1 < argc) batch_c = std::atoi(argv[++i]);
         else if (a == "--ctx" && i + 1 < argc) max_ctx = (uint32_t)std::stoul(argv[++i]);
         else if (a == "--ignore-eos") ignore_eos = true;
         else if (a == "--top5") dump_top5 = true;
+        else if (a == "--worker") worker_mode = true;
     }
 
-    auto prompt = parse_ids(ids_str);
     mg::GlimmerEngine engine;
     if (!engine.init(model_dir, shader_dir, max_ctx)) return 1;
     if (!drafter_path.empty() && !engine.load_drafter(drafter_path)) return 1;
 
+    // Persistent worker mode for zero-cold-start OpenAI HTTP/SSE server (tools/glimmer_server.py)
+    // Protocol: stdin line "<max_tokens> <ignore_eos:0|1> <id0,id1,...>"
+    //           stdout line "RESULT <ttft_ms> <decode_tps> <accept> <out_id0,out_id1,...>"
+    if (worker_mode) {
+        printf("READY\n");
+        fflush(stdout);
+        std::string line;
+        while (std::getline(std::cin, line)) {
+            if (line.empty()) continue;
+            if (line == "QUIT") break;
+            std::istringstream iss(line);
+            int mt = 256, ie = 0;
+            std::string csv;
+            if (!(iss >> mt >> ie >> csv)) { printf("ERROR bad_request\n"); fflush(stdout); continue; }
+            engine.reset();
+            auto p = parse_ids(csv);
+            mg::GenStats st{};
+            auto gen = engine.generate_greedy(p, mt, &st, ie != 0);
+            printf("RESULT %.2f %.2f %.2f ", st.ttft_ms, st.decode_tps, st.mean_accept);
+            for (size_t i = 0; i < gen.size(); ++i) printf("%s%u", i ? "," : "", gen[i]);
+            printf("\n");
+            fflush(stdout);
+        }
+        return 0;
+    }
+
+    if (batch_c > 1 || ids_str.find(';') != std::string::npos) {
+        auto prompts = parse_batch_ids(ids_str, batch_c);
+        mg::BatchStats bs{};
+        auto outs = engine.generate_batch_greedy(prompts, max_tokens, &bs, ignore_eos);
+        printf("\n=== Batch Result (C=%d) ===\n", bs.concurrency);
+        printf("Prompts: %d tot tok | Prefill: %.1f ms (%.1f tok/s) | Agg Decode: %.2f tok/s (%.2f tok/s/slot | %d tok | steps=%d | accept=%.2f/slot)\n",
+               bs.total_prompt_tokens, bs.prefill_ms, bs.prefill_tps, bs.agg_decode_tps, bs.per_slot_tps,
+               bs.total_gen_tokens, bs.spec_steps, bs.mean_accept_per_slot);
+        for (int s = 0; s < (int)outs.size(); ++s) {
+            printf("Slot %d IDs:", s);
+            for (uint32_t id : outs[s]) printf(" %u", id);
+            printf("\n");
+        }
+        return 0;
+    }
+
+    auto prompt = parse_ids(ids_str);
     if (dump_top5) {
         std::vector<float> logits;
         uint32_t top1 = engine.forward_tokens(prompt, &logits);
         printf("Top-1 token: %u (logit=%.5f)\n", top1, logits[top1]);
-        // Find top-5
         std::vector<std::pair<float, uint32_t>> best;
         for (uint32_t v = 0; v < (uint32_t)logits.size(); ++v) {
             if (best.size() < 5 || logits[v] > best.back().first) {
