@@ -246,6 +246,7 @@ void mg_df_attn(
     float top = -INFINITY;
     float mass = 0.0f;
 
+    constexpr float LOG2E = 1.4426950408889634f;
     for (uint i = lo + sg; i < hi; i += 4u) {
         const uint cpos = i & DF_RING_MASK;
         const ulong kv_off = (ulong(cpos) * DF_N_KV + kvh) * MG_HEAD_DIM;
@@ -256,8 +257,8 @@ void mg_df_attn(
 
         const float sc = simd_sum(dot(qv, kv));
         const float pk = max(top, sc);
-        const float rs = (top == -INFINITY) ? 0.0f : precise::exp(top - pk);
-        const float w = precise::exp(sc - pk);
+        const float rs = (top == -INFINITY) ? 0.0f : fast::exp2((top - pk) * LOG2E);
+        const float w  = fast::exp2((sc - pk) * LOG2E);
         mass = mass * rs + w;
         acc = acc * rs + vv * w;
         top = pk;
@@ -785,4 +786,25 @@ void mg_compact_df_taps(
             taps4[ulong(i) * stride4 + gid] = taps4[ulong(src_r) * stride4 + gid];
         }
     }
+}
+
+// 13. Gather winning tap rows from up to 8 concurrent slots into a single dense [tot_rows, 5*MG_HIDDEN] buffer
+//     so df_fc + hidden_norm + 5x K/V execute in ONE batched pass (cuts C=4/C=8 Draft+Ctx CB by ~6-14 ms!)
+struct DfGatherArgs {
+    uint tot_rows;
+    uint src_row[128]; // global source row index inside df_taps [C*16, 5*MG_HIDDEN]
+};
+
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void mg_gather_df_taps(
+    device const uint2* src_taps4 [[buffer(0)]],
+    device uint2* dst_taps4       [[buffer(1)]],
+    constant DfGatherArgs& a      [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    constexpr uint stride4 = (5u * MG_HIDDEN) >> 2; // 8320
+    const uint c = gid.x;
+    const uint r = gid.y;
+    if (c >= stride4 || r >= a.tot_rows) return;
+    dst_taps4[ulong(r) * stride4 + c] = src_taps4[ulong(a.src_row[r]) * stride4 + c];
 }

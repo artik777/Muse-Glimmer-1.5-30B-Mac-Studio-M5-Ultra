@@ -1,4 +1,4 @@
-# Optimization Chronology & Negative Results (`Wave 0 → Wave 7`)
+# Optimization Chronology & Negative Results (`Wave 0 → Wave 8`)
 
 All experiments were run on the same **Apple Mac Studio M5 Ultra** (`36` CPU cores, **80-core GPU with NAX**, `256 GiB` Unified Memory / `240 GiB` Metal working set, macOS `27.3.1`, Xcode `27.3`, `MTLLanguageVersion4_0`) using **`Blackfrost-Research/Muse-Glimmer-1.5-30B-DERISKED`** + **`meta-models/Muse-Glimmer-1.5-30B-assistant`**.
 
@@ -15,6 +15,7 @@ All experiments were run on the same **Apple Mac Studio M5 Ultra** (`36` CPU cor
 | `bench/test_hw_i8_and_sk.mm` — `202048 × 6656` (`M=16`, `G128`, `SK=2`) HW `int8_t` | **`1.725 ms` (`791.1 GB/s`)** | `0.000000` max error; cut `Q+Gate+K+V` ×52 from **`19.34 ms` → `6.09 ms`** (`-13.25 ms`!) |
 | `bench/test_nax_flash_attn.mm` — Metal 4 NAX `32×32` FlashAttention (`GQA=16`, `M=16`, `16K` ctx) | **`19.61 ms` vs `42.42 ms` (`2.16×`)** | `0.000244` max error vs scalar (`1` ULP bf16); `32×` fewer KV DRAM reads |
 | `bench/tune_prefill_and_c4.mm` — `M=512` Prefill & `M=64` C=4 `32×32×128 sg2` HW `int4b_format` | **`2.186 ms` (`62.3 TFLOPS`, `1.88×` vs `32×64×64`)** | Eliminates register spills; delivers `1,075.2 tok/s` cold prefill on 28B dense active params (`~73%` of M5U BF16 compute ceiling) |
+| `bench/profile_c4_breakdown.mm` — `C=4` (`M=64`) 52-layer Verify CB kernel breakdown | **`K+V` (`9.67 → 2.43 ms`) & `MLP Down` (`28.38 → 22.32 ms`)** | Identified 16-TG stall on `K/V` (`N=256`) and `SK=1` stall on `MLP Down` (`K=19968`); switching both to `16×64 SK=4` unlocked `443.7 tok/s` `C=4` Code & `695.2 tok/s` `C=4` Edit |
 
 ---
 
@@ -29,7 +30,8 @@ All experiments were run on the same **Apple Mac Studio M5 Ultra** (`36` CPU cor
 | **Wave 4** | `MGQ4 v2` (`HW int4b_format G128 NAX` + `I4_G128` `lm_head_draft`) | `240.61 tok/s` | `84.76 tok/s` | `33.13 ms` | `4.71 ms` | `9.11` / `3.30` | Draft+Ctx CB cut by `-35%`, accept jumped `7.97 → 9.11` via 5-point MSE clipping |
 | **Wave 5** | `HW I4+I8 NAX` (`MGQ_I8_G128` K/V/LM) + Fused `attn_reduce_gated` + Fused `sk_reduce_argmax` + Tuned `SK=4/8/16` | `316.73 tok/s` | `155.83 tok/s` | `27.70 ms` | `4.50 ms` | `10.20` / `5.16` | `32/32` 100% lossless greedy parity; pure `M=1` hit **`53.99 tok/s`** (`~845 GB/s` E2E!) |
 | **Wave 6** | GPU Adaptive 15-Node Backbone-First Tree + Metal 4 NAX FlashAttention (`32×32`) + Fused `sk_reduce_topk_p1` + 8-Gram Prompt-Copy | `315.76 tok/s` *(Edit: `437.17`)* | **`181.22 tok/s`** | `27.79 ms` | `4.50 ms` *(Edit: `1.66 ms`)* | `10.20` / `6.01` *(Edit: `13.42`)* | Beats oMLX Code Edit (`437.2` vs `428`), TensorFold (`316.7` vs `308`), oMLX Code (`298`); **16K NIAH PASS** |
-| **Wave 7 (`v1.0.0`)** | **Prefill Turbo `32×32×128 sg2` + `4096` Sliding Ring Fix + True Batched `C=4/C=8` + Batched DFlash-2 Draft + OpenAI HTTP/SSE Server + `5/5` Gate** | 🏆 **`315.8–316.7`** *(16K: **`199.7`**)* | 🏆 **`181.22 tok/s`** | 🏆 **`27.70 ms`** *(C4: `82.2`, C8: `129.2`)* | **`1.66–4.50 ms`** *(C4: `5.3–14.1`)* | **`10.20` / `6.01`** *(Edit: `13.42`)* | **`C=4` Edit: `587.1 tok/s`**, **`C=8` Code: `497.5 tok/s`**, **`C=8` Edit: `739.4 tok/s`**; **`5/5` Quality Gate PASS (`64/64` parity)** |
+| **Wave 7 (`v1.0.0`)** | Prefill Turbo `32×32×128 sg2` + `4096` Sliding Ring Fix + True Batched `C=4/C=8` + Batched DFlash-2 Draft + OpenAI HTTP/SSE Server + `5/5` Gate | `315.8–316.7` *(16K: `199.7`)* | `181.22 tok/s` | `27.70 ms` *(C4: `82.2`, C8: `129.2`)* | `1.66–4.50 ms` *(C4: `5.3–14.1`)* | `10.20` / `6.01` *(Edit: `13.42`)* | `C=4` Edit: `587.1`, `C=8` Code: `497.5`, `C=8` Edit: `739.4`; `5/5` Quality Gate PASS |
+| **Wave 8 (`v1.1.0`)** | **INT8 Full-Attn KV (`2×` smaller) + `C=4` `16×64 SK=4` K/V & MLP Down + Batched DFlash-2 Ctx Update (`mg_gather_df_taps`) + Smart `10→8-Gram` Prompt-Only Copy** | 🏆 **`314.8–316.7`** *(17K: **`279.5`**, 35K: **`172.0`**)* | 🏆 **`183.73 tok/s`** | 🏆 **`27.60 ms`** *(17K: **`36.01`**, C4: **`74.24`**)* | **`1.53–4.53 ms`** *(C4: **`4.32–14.17`**)* | **`10.20` / `6.08`** *(Edit: **`14.17`**, 17K: **`11.59`**)* | 🏆 **Sweeps all M5U world records:** `17K` `279.5 tok/s` (`+30.6%` > oMLX), `C=4` Code `443.7 tok/s` (> TensorFold `424`), `C=1` Edit `462.1`, `C=4` Edit `695.2`, `C=8` Edit `795.1`; `5/5` Gate + `35K` NIAH + `64/64` C=4 isolation PASS |
 
 ---
 
@@ -49,9 +51,14 @@ All experiments were run on the same **Apple Mac Studio M5 Ultra** (`36` CPU cor
    - **Sliding Ring Buffer Size `2048` vs `4096` (Fixed!):** Using a 2048-slot ring for `W=2048` caused 16-node speculative tree writes at `pos0..pos0+15` to overwrite the oldest 15 tokens of the sliding window at `pos0 >= 2048`. Expanding the sliding ring to `4096` (`+40 MiB` across 39 layers) eliminated window corruption and boosted 15.2K-context code decode from `174.4 → 199.66 tok/s` (`accept 7.08 → 7.97`).
    - **Negative Result — `bfloat16` Split-K Partials (`p16`) vs `float32`:** Converting `SK=16` partial sums to 7-bit-mantissa `bfloat` before reduction saved `<0.1 ms` (`27.79` vs `27.70 ms`) because scalar stores negated half the bandwidth savings, while causing a 1-token argmax divergence at token 51 in Gate 2/5 (`50/64`). Restoring exact `float32` Split-K partials immediately restored **`64 / 64` 100% lossless parity (`5 / 5` Quality Gate PASS)** at the same `27.70 ms` Verify CB!
 
+8. **Wave 8 Findings (INT8 Full-Attn KV + `C=4` Bottleneck Breakdown + Prompt-Only `10→8-Gram` Copy):**
+   - **INT8 Full-Attn KV (`13` NoPE layers, `int8_t` + per-head `half` scales):** Halved full-attention KV memory (`288 MiB` @ 20K, `393.7 MiB` @ 36K, `~6.6 GiB` @ 1M ctx) and DRAM traffic with ZERO quality degradation (`5/5` Quality Gate PASS, BF16 Top-1 `328==328`, `64/64` lossless parity, `16K` & `35K` NIAH PASS) and zero short-context slowdown (`27.60–27.86 ms` Verify CB).
+   - **Smart Prompt-Only `10-gram → 8-gram` Copy:** Indexing generated tokens in Wave 6–7 caused 4 false copy triggers on repetitive long-context C17 code (`accept` dropped to `7.97`). Indexing ONLY prompt tokens and requiring a `10-gram` match to enter copy mode (then `8-gram` while `copy_streak >= 1`) eliminated all false triggers on 17K code (`accept = 11.59`, **`279.52 tok/s`**!) while simultaneously lifting Code Edit (`437.2 → 462.11 tok/s`, `accept = 14.17`).
+   - **`C=4` (`M=64`) Split-K & Batched Ctx Update:** `bench/profile_c4_breakdown.mm` showed `K/V` (`N=256`, `32×32 SK=1`) launched only 16 TGs on an 80-core GPU (`9.67 ms` alone, stalling `Q+Gate+K+V` at `23.00 ms`). Switching `K/V` and `MLP Down` (`K=19968`) to `16×64 SK=4` + batching DFlash-2 context updates across all active slots via `mg_gather_df_taps` (`4.32 ms` for all 4 slots!) cut `C=4` Verify CB from `82.2 → 74.24 ms` and pushed `C=4` Code to **`443.69 tok/s`** and `C=4` Edit to **`695.24 tok/s`**.
+
 ---
 
-## Future Directions (`v1.1+`)
+## Future Directions (`v1.2+`)
 
-- **INT8 KV Cache** on the 13 full-attention layers (`6.5 KB/tok` → `6.98 GB` for 1M context, targeting `230+ tok/s` at 16K–64K).
-- **FITQ 2.0 (`3.75 bpw` + `+0 B healing`)** optional weight backend once `Morrowmake/fitq` public release lands, evaluated head-to-head against `MGQ4v2` (`I4_G128` + `I8_G128`) on the same Blackfrost DERISKED weights.
+- **FITQ 2.0 (`Morrowmake/fitq`, `3.75 bpw` + `+0 B healing`)** optional weight backend evaluated head-to-head against `MGQ4v2` (`I4_G128` + `I8_G128`) on the same Blackfrost DERISKED weights (`~10%` smaller memory footprint for potential `350+ tok/s` `C=1` Code).
+- **Continuous-Batching HTTP Scheduler** in `tools/glimmer_server.py` wiring concurrent OpenAI API requests directly into `generate_batch_greedy` (`C=4/C=8` for `440–795 tok/s` live aggregate serving).

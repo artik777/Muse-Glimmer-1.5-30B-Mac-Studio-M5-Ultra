@@ -36,49 +36,59 @@ Single-file 256-byte aligned container produced by our 36-core native C++20 quan
 | Tensor Group | Format | Precision / Layout | Role |
 |---|---|---|---|
 | Target `q/gate/o/mlp` projections | `MGQ_I4_G128` | 5-point MSE-clipped signed `int4b_format` (`4.125 bpw`), transposed `half[K/128, N]` scales | Zero-SRAM zero-barrier HW NAX (`806.5 GB/s`) |
-| Target `k_proj`, `v_proj`, `lm_head` | `MGQ_Q8_G64` | Affine `uint8` + `half2(scale, bias)` per 64 (`8.50 bpw`) | High-precision KV & exact target logits |
+| Target `k_proj`, `v_proj`, `lm_head` | `MGQ_I8_G128` | Zero-barrier HW `int8_t` + transposed `half[K/128, N]` (`8.125 bpw`) | `791.1 GB/s` HW NAX; exact target logits & KV projections |
 | Target `lm_head_draft.weight` | `MGQ_I4_G128` | `0.69 GiB` 4-bit projection copy | Ultra-fast DFlash-2 draft logits |
 | Target `embed_tokens` & norms | `MGQ_BF16` | Exact BF16 | Lossless token lookup & norms |
-| DFlash-2 Assistant linears & conv proj | `MGQ_I4_G128` | 5-layer `Q/K/V/O/MLP/fc/aconv_proj/mconv_proj` | `1.48 GiB` total drafter footprint |
+| DFlash-2 Assistant linears & conv proj | `MGQ_I4_G128` + `MGQ_I8_G128` (`df_sel_proj`) | 5-layer `Q/K/V/O/MLP/fc/aconv_proj/mconv_proj` | `1.48 GiB` total drafter footprint |
 
 ---
 
-## 4. Speculative Execution Pipeline (`DFlash-2`)
+## 4. Hybrid KV Cache (`BF16` Sliding + `INT8` Full NoPE)
 
-1. **Verify Command Buffer (`M=16`, concurrent encoder):**
-   - Runs all 52 target layers over `[anchor, draft_1..draft_15]` using Split-K HW `int4b_format` NAX (`SK=8`), fused `mg_splitk_reduce_swiglu`, fused `mg_post_norm_add_pre_norm`, and Split-K `GQA=16` attention.
+- **39 Sliding Layers (`l % 4 != 3`):** `BF16` 4096-slot ring buffer (`W=2048` active window + 16 tree slots so speculative writes never overwrite active context), fixed **`156 MiB`** regardless of context length.
+- **13 Full-Attention NoPE Layers (`l % 4 == 3`):** Per-token per-head symmetric **`int8_t` + `half` scale** (`mg_qk_norm_rope_kv_i8`, `mg_compact_kv_layer_i8`, `mg_attn_gqa16_split_i8`, `mg_attn_nax_gqa16_split_i8`, `mg_attn_nax_prefill_gated_i8`). Cuts full-attention KV memory & DRAM bandwidth in **half** (`6.6 KiB/tok` → `288 MiB` @ 20K, `393.7 MiB` @ 36K, **`~6.6 GiB` @ 1M ctx**), enabling **`279.52 tok/s`** at 17K context and **`171.96 tok/s`** at 35K NIAH with `5/5` quality gate parity.
+
+---
+
+## 5. Speculative Execution Pipeline (`DFlash-2` + Adaptive Tree + Multi-Slot `C=4/C=8`)
+
+1. **Verify Command Buffer (`M=16` for `C=1`, `M=16×C` for `C=2..8`, concurrent encoder):**
+   - Runs all 52 target layers over `[anchor, draft_1..draft_15]` using Split-K HW `int4b_format` / `int8_t` NAX (`16×64 SK=4/8/16` for `C=1`; `32×32×128 sg2` + `16×64 SK=4` on `K/V` & `MLP Down` for `C=4`), fused `mg_splitk_reduce_swiglu`, fused `mg_post_norm_add_pre_norm`, fused `mg_attn_reduce_gated`, and Metal 4 NAX `32×32` FlashAttention (`>= 512` ctx).
    - Taps hidden states at `target_layer_ids = [1, 13, 25, 37, 49]` into `df_taps` (`5 × 6656`).
-   - Computes target `lm_head` (`Q8_G64`) + `mg_softcap_argmax`.
-2. **Exact Greedy Verification (CPU/GPU sync):**
-   - Accepts the longest exact prefix matching target argmax + 1 bonus token (`1..16` tokens committed per step).
-3. **Merged Context-Update + Draft Command Buffer (`4.71 ms`):**
-   - Projects committed `df_taps` through assistant `fc` and appends to the 5-layer assistant KV cache.
-   - Runs the 5-layer DFlash-2 block-diffusion drafter (`mg_df_block_embed` + `mg_df_attn` + `mg_df_conv_prep/finish_add`), `lm_head_draft`, and 2-pass top-k/bigram walk (`mg_df_topk_p1`, `mg_df_topk_p2`, `mg_df_walk`) to emit the next 15 draft tokens.
+   - Computes target `lm_head` (`MGQ_I8_G128`) + fused `mg_splitk_reduce_argmax` (`C=1`) or `32×32×128` + `mg_softcap_argmax` (`C>1`).
+2. **Exact Lossless Tree Walk + Smart `10→8-Gram` Prompt-Copy (CPU):**
+   - Walks the verified 15-node tree along exact target argmax matches (`1..16` tokens committed per step).
+   - Enters zero-draft Prompt-Copy mode only on a `10-gram` match inside the prompt (preventing false triggers on long generative code), then allows `8-gram` continuation while `copy_streak >= 1` (`462.1 tok/s` `C=1` Edit, `695.2 tok/s` `C=4` Edit, `795.1 tok/s` `C=8` Edit).
+3. **Merged Batched Context-Update + Draft Command Buffer (`4.5 ms` `C=1`, `4.3–14.2 ms` `C=4`):**
+   - Compacts any non-contiguous winning tree rows in KV caches (`mg_compact_kv_layer` / `_i8`), gathers all active slots' winning tap rows via `mg_gather_df_taps`, and runs **one batched `df_fc` + 5-layer K/V context update** (`encode_df_context_update_batch`).
+   - Runs **one batched 5-layer DFlash-2 draft pass** (`encode_df_draft_batch`), `lm_head_draft` (`I4_G128`), fused top-k, and GPU Adaptive 15-Node Backbone-First Tree Builder (`mg_df_tree_build`).
 
 ---
 
-## 5. Directory Layout
+## 6. Directory Layout
 
 ```text
 .
 ├── Makefile
 ├── src/
-│   ├── main.mm               # CLI entrypoint & benchmark harness
-│   ├── glimmer_model.hpp     # Engine API & stats structs
-│   ├── glimmer_model.mm      # Metal 4 runtime, graph encoder, DFlash-2 loop
+│   ├── main.mm               # CLI entrypoint, batched C=4/C=8 harness & --worker daemon
+│   ├── glimmer_model.hpp     # Engine API, GenStats & BatchStats
+│   ├── glimmer_model.mm      # Metal 4 runtime, INT8 KV, DFlash-2 & batched C=1..8 engine
 │   ├── mgq_format.hpp        # MGQ4 / MGQ4v2 256B-aligned binary container spec
 │   └── safetensors.hpp       # Zero-copy BF16 safetensors loader
 ├── shaders/
 │   ├── mg_common.h           # Architecture constants & parameter structs
-│   ├── mg_ops.metal          # Fused RMSNorm, QK-norm+RoPE+KV, SwiGLU, softcap argmax
+│   ├── mg_ops.metal          # Fused RMSNorm, QK-norm+RoPE+KV (BF16/INT8), compact, SwiGLU, argmax
 │   ├── mg_gemm_nax.metal     # BF16 GEMV & Metal 4 NAX GEMM
-│   ├── mg_quant_nax.metal    # uint4 GEMV, Q4/Q8 SK NAX, HW int4b_format G128 NAX
-│   ├── mg_attn.metal         # GQA=16 Split-K FlashAttention + reduce
-│   └── mg_dflash2.metal      # DFlash-2 taps, convs, cross-attn, top-k & walk kernels
+│   ├── mg_quant_nax.metal    # uint4 GEMV, HW int4b_format & int8_t G128 SK & 32x32x128 NAX
+│   ├── mg_attn.metal         # GQA=16 Split-K & Metal 4 NAX 32x32 FlashAttention (BF16 & INT8 KV)
+│   └── mg_dflash2.metal      # DFlash-2 taps, gather, convs, cross-attn, top-k & adaptive tree builder
 ├── tools/
-│   ├── quantize_mgq.cpp      # 36-core native C++20 MGQ4v2 quantizer (4.59 s)
-│   └── run_prompt.py         # Chat-template & tokenizer wrapper
-├── bench/                    # Apple M5 Ultra Metal 4 silicon & NAX micro-benchmarks
+│   ├── quantize_mgq.cpp      # 36-core native C++20 MGQ4v2 quantizer (4.55 s)
+│   ├── run_prompt.py         # Chat-template & tokenizer wrapper
+│   ├── glimmer_server.py     # Zero-cold-start OpenAI-compatible HTTP/SSE server
+│   └── verify_quality.py     # 5-gate Blackfrost quality, parity, C17 compile & 16K NIAH suite
+├── bench/                    # Apple M5 Ultra Metal 4 silicon, NAX & C=4 breakdown micro-benchmarks
 └── docs/
     └── EXPERIMENTS.md        # Wave-by-wave optimization & negative-results log
 ```

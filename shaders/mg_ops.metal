@@ -247,6 +247,131 @@ void mg_compact_kv_layer(
     }
 }
 
+// 4c. QK-norm + RoPE/NoPE + INT8 KV Cache Write (2x smaller memory & DRAM traffic for 13 full layers!)
+//     Stores int8_t[max_ctx, 2, 128] + half[max_ctx, 2] per-token per-head scales.
+[[kernel, max_total_threads_per_threadgroup(64)]]
+void mg_qk_norm_rope_kv_i8(
+    device bfloat* q [[buffer(0)]],
+    device const bfloat* k_in [[buffer(1)]],
+    device const bfloat* v_in [[buffer(2)]],
+    device int8_t* k_cache [[buffer(3)]],
+    device int8_t* v_cache [[buffer(4)]],
+    device half* k_scale [[buffer(5)]],
+    device half* v_scale [[buffer(6)]],
+    constant MgQkRopeArgs& a [[buffer(7)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float part[2];
+    threadgroup float part_v[2];
+    const uint h = tg.x;
+    const uint r = tg.y;
+    if (r >= a.rows || h >= (MG_HEADS + MG_KV_HEADS)) return;
+
+    const uint half_d = MG_HEAD_DIM >> 1; // 64
+    const uint kv_pos   = a.start_pos + r;
+    const uint rope_pos = a.is_tree ? (a.start_pos + a.tree_depth[r]) : kv_pos;
+    const bool is_q = (h < MG_HEADS);
+
+    float x0, x1;
+    if (is_q) {
+        device bfloat* qh = q + (ulong(r) * MG_HEADS + h) * MG_HEAD_DIM;
+        x0 = float(qh[tid]);
+        x1 = float(qh[tid + half_d]);
+    } else {
+        const uint kvh = h - MG_HEADS;
+        device const bfloat* kh = k_in + (ulong(r) * MG_KV_HEADS + kvh) * MG_HEAD_DIM;
+        x0 = float(kh[tid]);
+        x1 = float(kh[tid + half_d]);
+    }
+
+    float ss = simd_sum(x0 * x0 + x1 * x1);
+    if (lane == 0u) part[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float rstd = rsqrt((part[0] + part[1]) / float(MG_HEAD_DIM) + MG_RMS_EPS);
+
+    const float scale = is_q ? (rstd * MG_QK_SCALE) : rstd;
+    float y0 = float(bfloat(x0 * scale));
+    float y1 = float(bfloat(x1 * scale));
+
+    if (a.theta > 0.0f) {
+        const float inv_freq = exp2((-float(2u * tid) / float(MG_HEAD_DIM)) * log2(a.theta));
+        const float ang = float(rope_pos) * inv_freq;
+        const float c = precise::cos(ang);
+        const float s = precise::sin(ang);
+        const float ry0 = y0 * c - y1 * s;
+        const float ry1 = y1 * c + y0 * s;
+        y0 = ry0;
+        y1 = ry1;
+    }
+
+    if (is_q) {
+        device bfloat* qh = q + (ulong(r) * MG_HEADS + h) * MG_HEAD_DIM;
+        qh[tid] = bfloat(y0);
+        qh[tid + half_d] = bfloat(y1);
+    } else {
+        const uint kvh = h - MG_HEADS;
+        device const bfloat* vh = v_in + (ulong(r) * MG_KV_HEADS + kvh) * MG_HEAD_DIM;
+        const float v0 = float(vh[tid]);
+        const float v1 = float(vh[tid + half_d]);
+
+        const float km = simd_max(max(fabs(y0), fabs(y1)));
+        const float vm = simd_max(max(fabs(v0), fabs(v1)));
+        if (lane == 0u) { part[sg] = km; part_v[sg] = vm; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float k_amax = max(part[0], part[1]);
+        const float v_amax = max(part_v[0], part_v[1]);
+        const float ks = (k_amax > 1e-12f) ? (k_amax / 127.0f) : 0.0f;
+        const float vs = (v_amax > 1e-12f) ? (v_amax / 127.0f) : 0.0f;
+        const float iks = (ks > 0.0f) ? (1.0f / ks) : 0.0f;
+        const float ivs = (vs > 0.0f) ? (1.0f / vs) : 0.0f;
+
+        const uint cpos = (a.ring_mask != 0u) ? (kv_pos & a.ring_mask) : kv_pos;
+        const ulong sc_idx = ulong(cpos) * MG_KV_HEADS + kvh;
+        if (tid == 0u) {
+            k_scale[sc_idx] = half(ks);
+            v_scale[sc_idx] = half(vs);
+        }
+        const ulong dst_off = sc_idx * MG_HEAD_DIM;
+        k_cache[dst_off + tid]          = int8_t(clamp(rint(y0 * iks), -127.0f, 127.0f));
+        k_cache[dst_off + tid + half_d] = int8_t(clamp(rint(y1 * iks), -127.0f, 127.0f));
+        v_cache[dst_off + tid]          = int8_t(clamp(rint(v0 * ivs), -127.0f, 127.0f));
+        v_cache[dst_off + tid + half_d] = int8_t(clamp(rint(v1 * ivs), -127.0f, 127.0f));
+    }
+}
+
+// 4d. Compact winning tree path in an INT8 KV cache layer
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void mg_compact_kv_layer_i8(
+    device int8_t* k_cache [[buffer(0)]],
+    device int8_t* v_cache [[buffer(1)]],
+    device half* k_scale [[buffer(2)]],
+    device half* v_scale [[buffer(3)]],
+    constant MgCompactArgs& a [[buffer(4)]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    if (tid >= MG_KV_DIM) return;
+    for (uint i = 0u; i < a.n_commit; ++i) {
+        const uint src_r = a.win_rows[i];
+        if (src_r != i) {
+            const uint dp = a.pos0 + i;
+            const uint sp = a.pos0 + src_r;
+            const uint dcp = (a.ring_mask != 0u) ? (dp & a.ring_mask) : dp;
+            const uint scp = (a.ring_mask != 0u) ? (sp & a.ring_mask) : sp;
+            k_cache[ulong(dcp) * MG_KV_DIM + tid] = k_cache[ulong(scp) * MG_KV_DIM + tid];
+            v_cache[ulong(dcp) * MG_KV_DIM + tid] = v_cache[ulong(scp) * MG_KV_DIM + tid];
+            if (tid < MG_KV_HEADS) {
+                k_scale[ulong(dcp) * MG_KV_HEADS + tid] = k_scale[ulong(scp) * MG_KV_HEADS + tid];
+                v_scale[ulong(dcp) * MG_KV_HEADS + tid] = v_scale[ulong(scp) * MG_KV_HEADS + tid];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+    }
+}
+
 // 5. In-place attention output gating: attn = bf16(sigmoid(gate) * attn)
 [[kernel]]
 void mg_sigmoid_mul(
