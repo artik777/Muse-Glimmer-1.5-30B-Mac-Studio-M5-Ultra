@@ -17,6 +17,7 @@ void mg_attn_gqa16_split(
     device float* part_m [[buffer(4)]],     // [rows, 32, splits]
     device float* part_l [[buffer(5)]],     // [rows, 32, splits]
     constant MgAttnArgs& a [[buffer(6)]],
+    device const MgTreeOut* tree_buf [[buffer(7)]],
     uint3 tg [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
@@ -26,12 +27,14 @@ void mg_attn_gqa16_split(
     const uint sp  = tg.z;
     if (kvh >= MG_KV_HEADS || r >= a.rows || sp >= a.splits) return;
 
-    const uint q_pos = a.is_tree ? (a.start_pos + a.tree_depth[r]) : (a.start_pos + r);
+    const bool tree_gpu = ((a.is_tree & 2u) != 0u);
+    const uint t_dep = tree_gpu ? tree_buf->depth[r] : a.tree_depth[r];
+    const uint q_pos = a.is_tree ? (a.start_pos + t_dep) : (a.start_pos + r);
     const bool is_sliding = (a.ring_mask != 0u);
     const uint k_min = (is_sliding && (q_pos + 1u) > a.window) ? (q_pos + 1u - a.window) : 0u;
     const uint k_end = a.is_tree ? (a.start_pos + a.rows) : (q_pos + 1u);
     const uint total_k = k_end - k_min;
-    const uint r_mask = a.is_tree ? a.tree_mask[r] : 0xffffffffu;
+    const uint r_mask = a.is_tree ? (tree_gpu ? tree_buf->anc_mask[r] : a.tree_mask[r]) : 0xffffffffu;
 
     const uint chunk = (total_k + a.splits - 1u) / a.splits;
     const uint sp_start = k_min + sp * chunk;
@@ -263,6 +266,65 @@ void mg_attn_reduce_gated_i8(
     }
 }
 
+// 3c. Fused Attention Reduce + Sigmoid Gate + Paired-Head (G=256) I8 Quantization!
+//     Grid: (MG_HEADS/2 = 16, rows, 1), TG: (64, 1, 1) -> 2 simdgroups = 2 heads = 256 elements = 1 G256 group!
+[[kernel, max_total_threads_per_threadgroup(64)]]
+void mg_attn_reduce_gated_i8_g256(
+    device const float* part_o [[buffer(0)]],
+    device const float* part_m [[buffer(1)]],
+    device const float* part_l [[buffer(2)]],
+    device const bfloat* gate  [[buffer(3)]],
+    device char4* out_i8       [[buffer(4)]],
+    device float* out_sc       [[buffer(5)]], // [16, rows]
+    constant MgAttnArgs& a     [[buffer(6)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float sm_am[2];
+    const uint p = tg.x;
+    const uint r = tg.y;
+    if (p >= (MG_HEADS >> 1) || r >= a.rows) return;
+    const uint h = (p << 1) + sg;
+
+    const ulong base_idx = (ulong(r) * MG_HEADS + h) * a.splits;
+    float m_max = -INFINITY;
+    for (uint sp = 0u; sp < a.splits; ++sp) m_max = max(m_max, part_m[base_idx + sp]);
+
+    float l_tot = 0.0f;
+    float4 o_tot = float4(0.0f);
+    for (uint sp = 0u; sp < a.splits; ++sp) {
+        const float pm = part_m[base_idx + sp];
+        if (pm == -INFINITY) continue;
+        const float w = precise::exp(pm - m_max);
+        l_tot += part_l[base_idx + sp] * w;
+        device const float* po = part_o + (base_idx + sp) * MG_HEAD_DIM + (lane << 2);
+        o_tot += float4(po[0], po[1], po[2], po[3]) * w;
+    }
+
+    const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+    const ulong off = (ulong(r) * MG_HEADS + h) * MG_HEAD_DIM;
+    const float4 g = mg_load_bf16x4(gate + off + (lane << 2));
+    const float4 s_g = 1.0f / (1.0f + precise::exp(-g));
+    const float4 yv = (o_tot * inv_l) * s_g;
+    const float am_sg = simd_max(max(max(fabs(yv.x), fabs(yv.y)), max(fabs(yv.z), fabs(yv.w))));
+    if (lane == 0u) sm_am[sg] = am_sg;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float am = max(sm_am[0], sm_am[1]);
+    const float gsc = (am > 1e-8f) ? (am / 127.0f) : 1.0f;
+    const float inv = (am > 1e-8f) ? (127.0f / am) : 0.0f;
+    out_i8[(off >> 2) + lane] = char4(
+        int8_t(rint(clamp(yv.x * inv, -127.0f, 127.0f))),
+        int8_t(rint(clamp(yv.y * inv, -127.0f, 127.0f))),
+        int8_t(rint(clamp(yv.z * inv, -127.0f, 127.0f))),
+        int8_t(rint(clamp(yv.w * inv, -127.0f, 127.0f))));
+    if (sg == 0u && lane == 0u) {
+        const uint stride = (a.sc_row_stride != 0u) ? a.sc_row_stride : a.rows;
+        out_sc[ulong(p) * stride + a.sc_row_off + r] = gsc;
+    }
+}
+
 #if __METAL_VERSION__ >= 400
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -282,6 +344,7 @@ void mg_attn_nax_gqa16_split(
     device float* part_m [[buffer(4)]],
     device float* part_l [[buffer(5)]],
     constant MgAttnArgs& a [[buffer(6)]],
+    device const MgTreeOut* tree_buf [[buffer(7)]],
     uint3 tg [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]])
 {
@@ -368,9 +431,10 @@ void mg_attn_nax_gqa16_split(
     const uint sub = tid & 3u;  // 0..3 (each thread handles 8 cols of the 32-col score row)
     const uint r_me = qr & 15u;
     const uint r_abs = r_base + r_me;
-    const uint q_pos_me = (r_me < M) ? (a.is_tree ? (a.start_pos + a.tree_depth[r_abs]) : (a.start_pos + r_abs)) : 0u;
+    const bool tree_gpu = ((a.is_tree & 2u) != 0u);
+    const uint q_pos_me = (r_me < M) ? (a.is_tree ? (a.start_pos + (tree_gpu ? tree_buf->depth[r_abs] : a.tree_depth[r_abs])) : (a.start_pos + r_abs)) : 0u;
     const uint k_min_me = (is_sliding && (q_pos_me + 1u) > a.window) ? (q_pos_me + 1u - a.window) : 0u;
-    const uint r_mask_me = (r_me < M && a.is_tree) ? a.tree_mask[r_abs] : 0xffffffffu;
+    const uint r_mask_me = (r_me < M && a.is_tree) ? (tree_gpu ? tree_buf->anc_mask[r_abs] : a.tree_mask[r_abs]) : 0xffffffffu;
 
     for (uint kb = sp_start; kb < sp_end; kb += 32u) {
         const uint klen = min(32u, sp_end - kb);
@@ -705,6 +769,7 @@ void mg_attn_gqa16_split_i8(
     device float* part_m [[buffer(6)]],
     device float* part_l [[buffer(7)]],
     constant MgAttnArgs& a [[buffer(8)]],
+    device const MgTreeOut* tree_buf [[buffer(9)]],
     uint3 tg [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
@@ -714,9 +779,10 @@ void mg_attn_gqa16_split_i8(
     const uint sp  = tg.z;
     if (kvh >= MG_KV_HEADS || r >= a.rows || sp >= a.splits) return;
 
-    const uint q_pos = a.is_tree ? (a.start_pos + a.tree_depth[r]) : (a.start_pos + r);
+    const bool tree_gpu = ((a.is_tree & 2u) != 0u);
+    const uint q_pos = a.is_tree ? (a.start_pos + (tree_gpu ? tree_buf->depth[r] : a.tree_depth[r])) : (a.start_pos + r);
     const uint k_end = a.is_tree ? (a.start_pos + a.rows) : (q_pos + 1u);
-    const uint r_mask = a.is_tree ? a.tree_mask[r] : 0xffffffffu;
+    const uint r_mask = a.is_tree ? (tree_gpu ? tree_buf->anc_mask[r] : a.tree_mask[r]) : 0xffffffffu;
 
     const uint chunk = (k_end + a.splits - 1u) / a.splits;
     const uint sp_start = sp * chunk;
@@ -804,6 +870,7 @@ void mg_attn_nax_gqa16_split_i8(
     device float* part_m [[buffer(6)]],
     device float* part_l [[buffer(7)]],
     constant MgAttnArgs& a [[buffer(8)]],
+    device const MgTreeOut* tree_buf [[buffer(9)]],
     uint3 tg [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]])
 {
@@ -866,8 +933,9 @@ void mg_attn_nax_gqa16_split_i8(
 
     constexpr float LOG2E = 1.4426950408889634f;
     const uint qr  = tid >> 2, sub = tid & 3u, r_me = qr & 15u, r_abs = r_base + r_me;
-    const uint q_pos_me = (r_me < M) ? (a.is_tree ? (a.start_pos + a.tree_depth[r_abs]) : (a.start_pos + r_abs)) : 0u;
-    const uint r_mask_me = (r_me < M && a.is_tree) ? a.tree_mask[r_abs] : 0xffffffffu;
+    const bool tree_gpu = ((a.is_tree & 2u) != 0u);
+    const uint q_pos_me = (r_me < M) ? (a.is_tree ? (a.start_pos + (tree_gpu ? tree_buf->depth[r_abs] : a.tree_depth[r_abs])) : (a.start_pos + r_abs)) : 0u;
+    const uint r_mask_me = (r_me < M && a.is_tree) ? (tree_gpu ? tree_buf->anc_mask[r_abs] : a.tree_mask[r_abs]) : 0xffffffffu;
 
     for (uint kb = sp_start; kb < sp_end; kb += 32u) {
         const uint klen = min(32u, sp_end - kb);
@@ -1115,3 +1183,303 @@ void mg_attn_nax_prefill_gated_i8(
     }
 }
 #endif
+
+// =============================================================================
+// 7. Wave 13: 256-TG Single-Pass Fused Short-Context Attention + Sigmoid Gate + I8_G128/G256!
+//    Grid: (MG_HEADS/2 = 16 pairs, rows, 1) -> 256 TGs @ M=16 (100% 80-core GPU occupancy!)
+//    TG:   (128, 1, 1) -> 4 simdgroups split K-loop in parallel & reduce in 4KB on-chip TG mem!
+//    Eliminates 52 MB part_o DRAM writes/reads + 52 MTLBarriers + 52 reduce dispatches!
+//    a.splits == 256 -> I8_G256 paired scale; else -> I8_G128 per-head scale!
+// =============================================================================
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void mg_attn_gqa16_fused_i8(
+    device const bfloat* q       [[buffer(0)]],
+    device const bfloat* k_cache [[buffer(1)]],
+    device const bfloat* v_cache [[buffer(2)]],
+    device const bfloat* gate    [[buffer(3)]],
+    device char4* out_i8         [[buffer(4)]],
+    device float* out_sc         [[buffer(5)]],
+    constant MgAttnArgs& a       [[buffer(6)]],
+    device const MgTreeOut* tree_buf [[buffer(7)]],
+    uint2 tg   [[threadgroup_position_in_grid]],
+    uint sg    [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]])
+{
+    threadgroup float sm0[4], sl0[4], so0[4][128];
+    threadgroup float sm1[4], sl1[4], so1[4][128];
+    threadgroup float sm_am[2];
+
+    const uint pair = tg.x;
+    const uint r    = tg.y;
+    if (pair >= (MG_HEADS >> 1) || r >= a.rows) return;
+
+    const uint h0  = pair << 1;
+    const uint h1  = h0 + 1u;
+    const uint kvh = pair >> 3; // GQA=16 -> pairs 0..7 share kvh=0, 8..15 share kvh=1
+    const bool tree_gpu = ((a.is_tree & 2u) != 0u);
+    const uint q_pos = a.is_tree ? (a.start_pos + (tree_gpu ? tree_buf->depth[r] : a.tree_depth[r])) : (a.start_pos + r);
+    const bool is_sliding = (a.ring_mask != 0u);
+    const uint k_min = (is_sliding && (q_pos + 1u) > a.window) ? (q_pos + 1u - a.window) : 0u;
+    const uint r_mask = a.is_tree ? (tree_gpu ? tree_buf->anc_mask[r] : a.tree_mask[r]) : 0xffffffffu;
+
+    const ulong qoff0 = (ulong(r) * MG_HEADS + h0) * MG_HEAD_DIM + (lane << 2);
+    const ulong qoff1 = (ulong(r) * MG_HEADS + h1) * MG_HEAD_DIM + (lane << 2);
+    const float4 qv0 = mg_load_bf16x4(q + qoff0) * a.sm_scale;
+    const float4 qv1 = mg_load_bf16x4(q + qoff1) * a.sm_scale;
+
+    float4 acc0 = float4(0.0f), acc1 = float4(0.0f);
+    float top0 = -INFINITY, top1 = -INFINITY;
+    float mass0 = 0.0f, mass1 = 0.0f;
+    constexpr float LOG2E = 1.4426950408889634f;
+
+    // Logical-position-aligned 16-token block partitioning: ((lpos >> 4) & 3) == sg!
+    // Guarantees 100% bit-exact softmax reduction parity between M=1 decode and M=16 tree verify!
+    const uint past_end = a.is_tree ? a.start_pos : (q_pos + 1u);
+    const uint b0 = k_min >> 4;
+    const uint first_b = b0 + ((sg - (b0 & 3u)) & 3u);
+    for (uint b = first_b; (b << 4) < past_end; b += 4u) {
+        const uint ks = max(k_min, b << 4);
+        const uint ke = min(past_end, (b + 1u) << 4);
+        for (uint kp = ks; kp < ke; ++kp) {
+            const uint cpos = is_sliding ? (kp & a.ring_mask) : kp;
+            const ulong kv_off = (ulong(cpos) * MG_KV_HEADS + kvh) * MG_HEAD_DIM + (lane << 2);
+            const float4 kv = mg_load_bf16x4(k_cache + kv_off);
+            const float4 vv = mg_load_bf16x4(v_cache + kv_off);
+
+            const float sc0 = simd_sum(dot(qv0, kv));
+            const float pk0 = max(top0, sc0);
+            const float rs0 = (top0 == -INFINITY) ? 0.0f : fast::exp2((top0 - pk0) * LOG2E);
+            const float w0  = fast::exp2((sc0 - pk0) * LOG2E);
+            mass0 = mass0 * rs0 + w0; acc0 = acc0 * rs0 + vv * w0; top0 = pk0;
+
+            const float sc1 = simd_sum(dot(qv1, kv));
+            const float pk1 = max(top1, sc1);
+            const float rs1 = (top1 == -INFINITY) ? 0.0f : fast::exp2((top1 - pk1) * LOG2E);
+            const float w1  = fast::exp2((sc1 - pk1) * LOG2E);
+            mass1 = mass1 * rs1 + w1; acc1 = acc1 * rs1 + vv * w1; top1 = pk1;
+        }
+    }
+
+    if (a.is_tree) {
+        for (uint tr = 0u; tr < a.rows; ++tr) {
+            if (((r_mask >> tr) & 1u) == 0u) continue;
+            const uint t_pos = a.start_pos + (tree_gpu ? tree_buf->depth[tr] : a.tree_depth[tr]);
+            if (((t_pos >> 4) & 3u) != sg) continue;
+            const uint kp = a.start_pos + tr;
+            const uint cpos = is_sliding ? (kp & a.ring_mask) : kp;
+            const ulong kv_off = (ulong(cpos) * MG_KV_HEADS + kvh) * MG_HEAD_DIM + (lane << 2);
+            const float4 kv = mg_load_bf16x4(k_cache + kv_off);
+            const float4 vv = mg_load_bf16x4(v_cache + kv_off);
+
+            const float sc0 = simd_sum(dot(qv0, kv));
+            const float pk0 = max(top0, sc0);
+            const float rs0 = (top0 == -INFINITY) ? 0.0f : fast::exp2((top0 - pk0) * LOG2E);
+            const float w0  = fast::exp2((sc0 - pk0) * LOG2E);
+            mass0 = mass0 * rs0 + w0; acc0 = acc0 * rs0 + vv * w0; top0 = pk0;
+
+            const float sc1 = simd_sum(dot(qv1, kv));
+            const float pk1 = max(top1, sc1);
+            const float rs1 = (top1 == -INFINITY) ? 0.0f : fast::exp2((top1 - pk1) * LOG2E);
+            const float w1  = fast::exp2((sc1 - pk1) * LOG2E);
+            mass1 = mass1 * rs1 + w1; acc1 = acc1 * rs1 + vv * w1; top1 = pk1;
+        }
+    }
+
+    const uint d0 = lane << 2;
+    if (lane == 0u) { sm0[sg] = top0; sl0[sg] = mass0; sm1[sg] = top1; sl1[sg] = mass1; }
+    so0[sg][d0 + 0u] = acc0.x; so0[sg][d0 + 1u] = acc0.y; so0[sg][d0 + 2u] = acc0.z; so0[sg][d0 + 3u] = acc0.w;
+    so1[sg][d0 + 0u] = acc1.x; so1[sg][d0 + 1u] = acc1.y; so1[sg][d0 + 2u] = acc1.z; so1[sg][d0 + 3u] = acc1.w;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float4 yv = float4(0.0f);
+    float am_sg = 0.0f;
+    if (sg < 2u) {
+        threadgroup float* sm = (sg == 0u) ? sm0 : sm1;
+        threadgroup float* sl = (sg == 0u) ? sl0 : sl1;
+        const float peak = max(max(sm[0], sm[1]), max(sm[2], sm[3]));
+        float denom = 0.0f;
+        float4 tot = float4(0.0f);
+        if (isfinite(peak)) {
+            for (uint s = 0u; s < 4u; ++s) {
+                if (!isfinite(sm[s]) || sl[s] <= 0.0f) continue;
+                const float w = precise::exp(sm[s] - peak);
+                denom += w * sl[s];
+                const float4 sv = (sg == 0u)
+                    ? float4(so0[s][d0], so0[s][d0+1u], so0[s][d0+2u], so0[s][d0+3u])
+                    : float4(so1[s][d0], so1[s][d0+1u], so1[s][d0+2u], so1[s][d0+3u]);
+                tot += w * sv;
+            }
+        }
+        const ulong off = (ulong(r) * MG_HEADS + (h0 + sg)) * MG_HEAD_DIM;
+        const float4 gv = mg_load_bf16x4(gate + off + d0);
+        const float4 sig = 1.0f / (1.0f + precise::exp(-gv));
+        yv = (tot * ((denom > 0.0f) ? (1.0f / denom) : 0.0f)) * sig;
+        am_sg = simd_max(max(max(fabs(yv.x), fabs(yv.y)), max(fabs(yv.z), fabs(yv.w))));
+        if (lane == 0u) sm_am[sg] = am_sg;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg < 2u) {
+        const bool is_g256 = (a.splits == 256u);
+        const float am = is_g256 ? max(sm_am[0], sm_am[1]) : am_sg;
+        const float gsc = (am > 1e-8f) ? (am / 127.0f) : 1.0f;
+        const float inv = (am > 1e-8f) ? (127.0f / am) : 0.0f;
+        const ulong off4 = ((ulong(r) * MG_HEADS + (h0 + sg)) * MG_HEAD_DIM) >> 2;
+        out_i8[off4 + lane] = char4(
+            int8_t(rint(clamp(yv.x * inv, -127.0f, 127.0f))),
+            int8_t(rint(clamp(yv.y * inv, -127.0f, 127.0f))),
+            int8_t(rint(clamp(yv.z * inv, -127.0f, 127.0f))),
+            int8_t(rint(clamp(yv.w * inv, -127.0f, 127.0f))));
+        const uint stride = (a.sc_row_stride != 0u) ? a.sc_row_stride : a.rows;
+        if (is_g256) {
+            if (sg == 0u && lane == 0u) out_sc[ulong(pair) * stride + a.sc_row_off + r] = gsc;
+        } else {
+            if (lane == 0u) out_sc[ulong(h0 + sg) * stride + a.sc_row_off + r] = gsc;
+        }
+    }
+}
+
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void mg_attn_gqa16_fused_i8_kv8(
+    device const bfloat* q       [[buffer(0)]],
+    device const int8_t* k_cache [[buffer(1)]],
+    device const int8_t* v_cache [[buffer(2)]],
+    device const half* k_scale   [[buffer(3)]],
+    device const half* v_scale   [[buffer(4)]],
+    device const bfloat* gate    [[buffer(5)]],
+    device char4* out_i8         [[buffer(6)]],
+    device float* out_sc         [[buffer(7)]],
+    constant MgAttnArgs& a       [[buffer(8)]],
+    device const MgTreeOut* tree_buf [[buffer(9)]],
+    uint2 tg   [[threadgroup_position_in_grid]],
+    uint sg    [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]])
+{
+    threadgroup float sm0[4], sl0[4], so0[4][128];
+    threadgroup float sm1[4], sl1[4], so1[4][128];
+    threadgroup float sm_am[2];
+
+    const uint pair = tg.x;
+    const uint r    = tg.y;
+    if (pair >= (MG_HEADS >> 1) || r >= a.rows) return;
+
+    const uint h0  = pair << 1;
+    const uint h1  = h0 + 1u;
+    const uint kvh = pair >> 3;
+    const bool tree_gpu = ((a.is_tree & 2u) != 0u);
+    const uint q_pos = a.is_tree ? (a.start_pos + (tree_gpu ? tree_buf->depth[r] : a.tree_depth[r])) : (a.start_pos + r);
+    const uint r_mask = a.is_tree ? (tree_gpu ? tree_buf->anc_mask[r] : a.tree_mask[r]) : 0xffffffffu;
+
+    const ulong qoff0 = (ulong(r) * MG_HEADS + h0) * MG_HEAD_DIM + (lane << 2);
+    const ulong qoff1 = (ulong(r) * MG_HEADS + h1) * MG_HEAD_DIM + (lane << 2);
+    const float4 qv0 = mg_load_bf16x4(q + qoff0) * a.sm_scale;
+    const float4 qv1 = mg_load_bf16x4(q + qoff1) * a.sm_scale;
+
+    float4 acc0 = float4(0.0f), acc1 = float4(0.0f);
+    float top0 = -INFINITY, top1 = -INFINITY;
+    float mass0 = 0.0f, mass1 = 0.0f;
+    constexpr float LOG2E = 1.4426950408889634f;
+
+    // Logical-position-aligned 16-token block partitioning: ((lpos >> 4) & 3) == sg!
+    const uint past_end = a.is_tree ? a.start_pos : (q_pos + 1u);
+    for (uint b = sg; (b << 4) < past_end; b += 4u) {
+        const uint ks = b << 4;
+        const uint ke = min(past_end, ks + 16u);
+        for (uint kp = ks; kp < ke; ++kp) {
+            const ulong sc_idx = ulong(kp) * MG_KV_HEADS + kvh;
+            const ulong kv_off = sc_idx * MG_HEAD_DIM + (lane << 2);
+            const float4 kv = mg_load_i8x4(k_cache + kv_off, float(k_scale[sc_idx]));
+            const float4 vv = mg_load_i8x4(v_cache + kv_off, float(v_scale[sc_idx]));
+
+            const float sc0 = simd_sum(dot(qv0, kv));
+            const float pk0 = max(top0, sc0);
+            const float rs0 = (top0 == -INFINITY) ? 0.0f : fast::exp2((top0 - pk0) * LOG2E);
+            const float w0  = fast::exp2((sc0 - pk0) * LOG2E);
+            mass0 = mass0 * rs0 + w0; acc0 = acc0 * rs0 + vv * w0; top0 = pk0;
+
+            const float sc1 = simd_sum(dot(qv1, kv));
+            const float pk1 = max(top1, sc1);
+            const float rs1 = (top1 == -INFINITY) ? 0.0f : fast::exp2((top1 - pk1) * LOG2E);
+            const float w1  = fast::exp2((sc1 - pk1) * LOG2E);
+            mass1 = mass1 * rs1 + w1; acc1 = acc1 * rs1 + vv * w1; top1 = pk1;
+        }
+    }
+
+    if (a.is_tree) {
+        for (uint tr = 0u; tr < a.rows; ++tr) {
+            if (((r_mask >> tr) & 1u) == 0u) continue;
+            const uint t_pos = a.start_pos + (tree_gpu ? tree_buf->depth[tr] : a.tree_depth[tr]);
+            if (((t_pos >> 4) & 3u) != sg) continue;
+            const uint kp = a.start_pos + tr;
+            const ulong sc_idx = ulong(kp) * MG_KV_HEADS + kvh;
+            const ulong kv_off = sc_idx * MG_HEAD_DIM + (lane << 2);
+            const float4 kv = mg_load_i8x4(k_cache + kv_off, float(k_scale[sc_idx]));
+            const float4 vv = mg_load_i8x4(v_cache + kv_off, float(v_scale[sc_idx]));
+
+            const float sc0 = simd_sum(dot(qv0, kv));
+            const float pk0 = max(top0, sc0);
+            const float rs0 = (top0 == -INFINITY) ? 0.0f : fast::exp2((top0 - pk0) * LOG2E);
+            const float w0  = fast::exp2((sc0 - pk0) * LOG2E);
+            mass0 = mass0 * rs0 + w0; acc0 = acc0 * rs0 + vv * w0; top0 = pk0;
+
+            const float sc1 = simd_sum(dot(qv1, kv));
+            const float pk1 = max(top1, sc1);
+            const float rs1 = (top1 == -INFINITY) ? 0.0f : fast::exp2((top1 - pk1) * LOG2E);
+            const float w1  = fast::exp2((sc1 - pk1) * LOG2E);
+            mass1 = mass1 * rs1 + w1; acc1 = acc1 * rs1 + vv * w1; top1 = pk1;
+        }
+    }
+
+    const uint d0 = lane << 2;
+    if (lane == 0u) { sm0[sg] = top0; sl0[sg] = mass0; sm1[sg] = top1; sl1[sg] = mass1; }
+    so0[sg][d0 + 0u] = acc0.x; so0[sg][d0 + 1u] = acc0.y; so0[sg][d0 + 2u] = acc0.z; so0[sg][d0 + 3u] = acc0.w;
+    so1[sg][d0 + 0u] = acc1.x; so1[sg][d0 + 1u] = acc1.y; so1[sg][d0 + 2u] = acc1.z; so1[sg][d0 + 3u] = acc1.w;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float4 yv = float4(0.0f);
+    float am_sg = 0.0f;
+    if (sg < 2u) {
+        threadgroup float* sm = (sg == 0u) ? sm0 : sm1;
+        threadgroup float* sl = (sg == 0u) ? sl0 : sl1;
+        const float peak = max(max(sm[0], sm[1]), max(sm[2], sm[3]));
+        float denom = 0.0f;
+        float4 tot = float4(0.0f);
+        if (isfinite(peak)) {
+            for (uint s = 0u; s < 4u; ++s) {
+                if (!isfinite(sm[s]) || sl[s] <= 0.0f) continue;
+                const float w = precise::exp(sm[s] - peak);
+                denom += w * sl[s];
+                const float4 sv = (sg == 0u)
+                    ? float4(so0[s][d0], so0[s][d0+1u], so0[s][d0+2u], so0[s][d0+3u])
+                    : float4(so1[s][d0], so1[s][d0+1u], so1[s][d0+2u], so1[s][d0+3u]);
+                tot += w * sv;
+            }
+        }
+        const ulong off = (ulong(r) * MG_HEADS + (h0 + sg)) * MG_HEAD_DIM;
+        const float4 gv = mg_load_bf16x4(gate + off + d0);
+        const float4 sig = 1.0f / (1.0f + precise::exp(-gv));
+        yv = (tot * ((denom > 0.0f) ? (1.0f / denom) : 0.0f)) * sig;
+        am_sg = simd_max(max(max(fabs(yv.x), fabs(yv.y)), max(fabs(yv.z), fabs(yv.w))));
+        if (lane == 0u) sm_am[sg] = am_sg;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg < 2u) {
+        const bool is_g256 = (a.splits == 256u);
+        const float am = is_g256 ? max(sm_am[0], sm_am[1]) : am_sg;
+        const float gsc = (am > 1e-8f) ? (am / 127.0f) : 1.0f;
+        const float inv = (am > 1e-8f) ? (127.0f / am) : 0.0f;
+        const ulong off4 = ((ulong(r) * MG_HEADS + (h0 + sg)) * MG_HEAD_DIM) >> 2;
+        out_i8[off4 + lane] = char4(
+            int8_t(rint(clamp(yv.x * inv, -127.0f, 127.0f))),
+            int8_t(rint(clamp(yv.y * inv, -127.0f, 127.0f))),
+            int8_t(rint(clamp(yv.z * inv, -127.0f, 127.0f))),
+            int8_t(rint(clamp(yv.w * inv, -127.0f, 127.0f))));
+        const uint stride = (a.sc_row_stride != 0u) ? a.sc_row_stride : a.rows;
+        if (is_g256) {
+            if (sg == 0u && lane == 0u) out_sc[ulong(pair) * stride + a.sc_row_off + r] = gsc;
+        } else {
+            if (lane == 0u) out_sc[ulong(h0 + sg) * stride + a.sc_row_off + r] = gsc;
+        }
+    }
+}

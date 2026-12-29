@@ -32,17 +32,18 @@ static inline uint16_t f32_to_f16(float x) {
     return u;
 }
 
-// Quantize BF16 [N, K] -> MGQ_I4_G128:
-//   dst_qs: [N, K/2] packed signed 4-bit two's-complement [-8..+7] (metal::int4b_format)
-//   dst_sc_T: [K/128, N] half scales (transposed [G, N] for coalesced zero-barrier NAX loads!)
-//   Uses 5-point MSE-optimal clipping per group of 128 to minimize quantization distortion!
-static void quantize_i4_g128(const uint16_t* src, uint32_t N, uint32_t K,
-                             uint8_t* dst_qs, uint16_t* dst_sc_T, int nthreads)
+// Quantize BF16 [N, K] -> MGQ_I4_G128 or MGQ_I4_G256 (group_size = 128 or 256):
+//   dst_qs:   [N, K/2] packed signed 4-bit two's-complement [-8..+7] (metal::int4b_format)
+//   dst_sc_T: [K/GS, N] half scales (transposed [G, N] for coalesced zero-barrier NAX loads!)
+//   Uses 7-point MSE-optimal clipping per group to minimize quantization distortion!
+static void quantize_i4_gn(const uint16_t* src, uint32_t N, uint32_t K, uint32_t GS,
+                           uint8_t* dst_qs, uint16_t* dst_sc_T, int nthreads)
 {
-    const uint32_t G = K / 128;
-    static constexpr float kClips[5] = {1.00f, 0.94f, 0.88f, 0.82f, 0.76f};
+    const uint32_t G = K / GS;
+    static constexpr float kClips[7] = {1.00f, 0.96f, 0.92f, 0.88f, 0.84f, 0.80f, 0.76f};
     std::atomic<uint32_t> next_row{0};
     auto worker = [&]() {
+        std::vector<float> vals(GS);
         while (true) {
             uint32_t r0 = next_row.fetch_add(16, std::memory_order_relaxed);
             if (r0 >= N) break;
@@ -51,10 +52,9 @@ static void quantize_i4_g128(const uint16_t* src, uint32_t N, uint32_t K,
                 const uint16_t* row = src + (size_t)r * K;
                 uint8_t* out_q = dst_qs + (size_t)r * (K / 2);
                 for (uint32_t g = 0; g < G; ++g) {
-                    const uint16_t* gp = row + g * 128;
-                    float vals[128];
+                    const uint16_t* gp = row + g * GS;
                     float amax = 0.0f;
-                    for (int i = 0; i < 128; ++i) {
+                    for (uint32_t i = 0; i < GS; ++i) {
                         float v = bf16_to_f32(gp[i]);
                         vals[i] = v;
                         float av = fabsf(v);
@@ -67,7 +67,7 @@ static void quantize_i4_g128(const uint16_t* src, uint32_t N, uint32_t K,
                             float sc = (amax * c) / 7.5f;
                             float inv = 1.0f / sc;
                             float err = 0.0f;
-                            for (int i = 0; i < 128; ++i) {
+                            for (uint32_t i = 0; i < GS; ++i) {
                                 int q = std::clamp((int)std::lrintf(vals[i] * inv), -8, 7);
                                 float d = vals[i] - q * sc;
                                 err += d * d;
@@ -78,13 +78,12 @@ static void quantize_i4_g128(const uint16_t* src, uint32_t N, uint32_t K,
                     __fp16 sc_h = (__fp16)best_scale;
                     float sc_f = (float)sc_h;
                     float inv_sc = (sc_f > 1e-12f) ? (1.0f / sc_f) : 0.0f;
-                    // Store transposed [G, N]
                     uint16_t sc_u;
                     std::memcpy(&sc_u, &sc_h, 2);
                     dst_sc_T[(size_t)g * N + r] = sc_u;
 
-                    uint8_t* qg = out_q + g * 64;
-                    for (int i = 0; i < 64; ++i) {
+                    uint8_t* qg = out_q + g * (GS / 2);
+                    for (uint32_t i = 0; i < GS / 2; ++i) {
                         int q0 = std::clamp((int)std::lrintf(vals[2 * i]     * inv_sc), -8, 7);
                         int q1 = std::clamp((int)std::lrintf(vals[2 * i + 1] * inv_sc), -8, 7);
                         qg[i] = uint8_t((q0 & 0xF) | ((q1 & 0xF) << 4));
@@ -141,15 +140,16 @@ static void quantize_q8_g64(const uint16_t* src, uint32_t N, uint32_t K,
     for (auto& t : ths) t.join();
 }
 
-// Quantize BF16 [N, K] -> MGQ_I8_G128:
+// Quantize BF16 [N, K] -> MGQ_I8_G128 or MGQ_I8_G256:
 //   dst_qs:   [N, K] int8_t signed [-127..+127] (zero-barrier HW int8_t NAX!)
-//   dst_sc_T: [K/128, N] half scales (transposed [G, N] for coalesced NAX loads!)
-static void quantize_i8_g128(const uint16_t* src, uint32_t N, uint32_t K,
-                             int8_t* dst_qs, uint16_t* dst_sc_T, int nthreads)
+//   dst_sc_T: [K/GS, N] half scales (transposed [G, N] for coalesced NAX loads!)
+static void quantize_i8_gn(const uint16_t* src, uint32_t N, uint32_t K, uint32_t GS,
+                           int8_t* dst_qs, uint16_t* dst_sc_T, int nthreads)
 {
-    const uint32_t G = K / 128;
+    const uint32_t G = K / GS;
     std::atomic<uint32_t> next_row{0};
     auto worker = [&]() {
+        std::vector<float> vals(GS);
         while (true) {
             uint32_t r0 = next_row.fetch_add(16, std::memory_order_relaxed);
             if (r0 >= N) break;
@@ -158,10 +158,9 @@ static void quantize_i8_g128(const uint16_t* src, uint32_t N, uint32_t K,
                 const uint16_t* row = src + (size_t)r * K;
                 int8_t* out_q = dst_qs + (size_t)r * K;
                 for (uint32_t g = 0; g < G; ++g) {
-                    const uint16_t* gp = row + g * 128;
-                    float vals[128];
+                    const uint16_t* gp = row + g * GS;
                     float amax = 0.0f;
-                    for (int i = 0; i < 128; ++i) {
+                    for (uint32_t i = 0; i < GS; ++i) {
                         float v = bf16_to_f32(gp[i]);
                         vals[i] = v;
                         float av = fabsf(v);
@@ -170,8 +169,8 @@ static void quantize_i8_g128(const uint16_t* src, uint32_t N, uint32_t K,
                     float scale = (amax > 1e-12f) ? (amax / 127.0f) : 0.0f;
                     float inv_s = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
                     dst_sc_T[(size_t)g * N + r] = f32_to_f16(scale);
-                    int8_t* gq = out_q + g * 128;
-                    for (int i = 0; i < 128; ++i) {
+                    int8_t* gq = out_q + g * GS;
+                    for (uint32_t i = 0; i < GS; ++i) {
                         int q = (int)lrintf(vals[i] * inv_s);
                         if (q < -127) q = -127;
                         if (q >  127) q =  127;
@@ -214,19 +213,24 @@ struct PlanItem {
 
 int main(int argc, char** argv) {
     if (argc < 4) {
-        fprintf(stderr, "Usage: %s <target|assistant> <src_dir> <out.mgq4>\n", argv[0]);
+        fprintf(stderr, "Usage: %s <target|assistant> <src_dir> <out.mgq4> [--g256]\n", argv[0]);
         return 1;
     }
     std::string mode = argv[1];
     std::string src_dir = argv[2];
     std::string out_path = argv[3];
+    bool use_g256 = (argc >= 5 && std::string(argv[4]) == "--g256");
+    bool use_hybrid_g256 = (argc >= 5 && std::string(argv[4]) == "--hybrid-g256");
     bool is_target = (mode == "target");
+    const mg::MgqDtype dt_i4 = (use_g256 || use_hybrid_g256) ? mg::MGQ_I4_G256 : mg::MGQ_I4_G128;
+    const mg::MgqDtype dt_i8 = (use_g256 || use_hybrid_g256) ? mg::MGQ_I8_G256 : mg::MGQ_I8_G128;
     int nthreads = (int)std::min<unsigned>(32, std::max<unsigned>(4, std::thread::hardware_concurrency()));
 
     auto t0 = std::chrono::steady_clock::now();
     mg::SafetensorsStore store;
     store.load_dir(src_dir);
-    printf("[quant v2] Loaded %s (%zu tensors, using %d threads)\n", src_dir.c_str(), store.tensors.size(), nthreads);
+    printf("[quant %s] Loaded %s (%zu tensors, using %d threads)\n",
+           use_hybrid_g256 ? "v3h-HybridG256" : (use_g256 ? "v3-G256" : "v2-G128"), src_dir.c_str(), store.tensors.size(), nthreads);
 
     std::vector<PlanItem> plan;
     for (const auto& [name, ti] : store.tensors) {
@@ -243,29 +247,32 @@ int main(int argc, char** argv) {
             if (name == "lm_head.weight" ||
                 name.find("self_attn.k_proj.weight") != std::string::npos ||
                 name.find("self_attn.v_proj.weight") != std::string::npos) {
-                dt = mg::MGQ_I8_G128;
+                dt = dt_i8;
             } else if (name.find(".weight") != std::string::npos &&
                        name.find("layernorm") == std::string::npos &&
                        name.find("embed_tokens") == std::string::npos &&
                        name != "model.language_model.norm.weight") {
-                dt = mg::MGQ_I4_G128;
+                if (use_hybrid_g256 &&
+                    (name.find("self_attn.o_proj.weight") != std::string::npos ||
+                     name.find("mlp.down_proj.weight") != std::string::npos)) {
+                    dt = mg::MGQ_I4_G128;
+                } else {
+                    dt = dt_i4;
+                }
             }
         } else {
-            // DFlash-2 assistant: quantize ALL 5-layer linears + fc + conv kernel_projections to I4_G128,
-            // and candidate_selector.hidden_projection to HW I8_G128!
             if ((name.find("self_attn.") != std::string::npos && name.find("_proj.weight") != std::string::npos) ||
                 (name.find("mlp.") != std::string::npos && name.find("_proj.weight") != std::string::npos) ||
                 name.find("kernel_projection.weight") != std::string::npos ||
                 name == "fc.weight") {
-                dt = mg::MGQ_I4_G128;
+                dt = dt_i4;
             } else if (name == "candidate_selector.hidden_projection.weight") {
-                dt = mg::MGQ_I8_G128;
+                dt = dt_i8;
             }
         }
         plan.push_back({name, name, dt, rows, cols});
-        // Add ultra-fast I4_G128 lm_head_draft.weight copy for DFlash-2 draft CB (target verify stays lossless Q8_G64!)
         if (is_target && name == "lm_head.weight") {
-            plan.push_back({"lm_head_draft.weight", name, mg::MGQ_I4_G128, rows, cols});
+            plan.push_back({"lm_head_draft.weight", name, dt_i4, rows, cols});
         }
     }
     std::sort(plan.begin(), plan.end(), [](const auto& a, const auto& b){ return a.out_name < b.out_name; });
@@ -286,21 +293,21 @@ int main(int argc, char** argv) {
             e.data_offset = cur_off;
             e.data_bytes = (uint64_t)e.rows * e.cols * 2;
             cur_off = mg::mgq_align_up(cur_off + e.data_bytes);
-        } else if (e.dtype == mg::MGQ_I4_G128) {
-            e.group_size = 128;
+        } else if (e.dtype == mg::MGQ_I4_G128 || e.dtype == mg::MGQ_I4_G256) {
+            e.group_size = (e.dtype == mg::MGQ_I4_G256) ? 256 : 128;
             e.data_offset = cur_off;
             e.data_bytes = (uint64_t)e.rows * (e.cols / 2);
             cur_off = mg::mgq_align_up(cur_off + e.data_bytes);
             e.sb_offset = cur_off;
-            e.sb_bytes = (uint64_t)e.rows * (e.cols / 128) * 2; // half [G, N]
+            e.sb_bytes = (uint64_t)e.rows * (e.cols / e.group_size) * 2; // half [G, N]
             cur_off = mg::mgq_align_up(cur_off + e.sb_bytes);
-        } else if (e.dtype == mg::MGQ_I8_G128) {
-            e.group_size = 128;
+        } else if (e.dtype == mg::MGQ_I8_G128 || e.dtype == mg::MGQ_I8_G256) {
+            e.group_size = (e.dtype == mg::MGQ_I8_G256) ? 256 : 128;
             e.data_offset = cur_off;
             e.data_bytes = (uint64_t)e.rows * e.cols;
             cur_off = mg::mgq_align_up(cur_off + e.data_bytes);
             e.sb_offset = cur_off;
-            e.sb_bytes = (uint64_t)e.rows * (e.cols / 128) * 2; // half [G, N]
+            e.sb_bytes = (uint64_t)e.rows * (e.cols / e.group_size) * 2; // half [G, N]
             cur_off = mg::mgq_align_up(cur_off + e.sb_bytes);
         } else if (e.dtype == mg::MGQ_Q8_G64) {
             e.group_size = 64;
@@ -333,19 +340,19 @@ int main(int argc, char** argv) {
         if (e.dtype == mg::MGQ_BF16) {
             write_all(fd, ti.ptr, (size_t)e.data_bytes);
             wpos += e.data_bytes;
-        } else if (e.dtype == mg::MGQ_I4_G128) {
+        } else if (e.dtype == mg::MGQ_I4_G128 || e.dtype == mg::MGQ_I4_G256) {
             qbuf.resize((size_t)e.data_bytes);
             sbbuf.resize((size_t)(e.sb_bytes / 2));
-            quantize_i4_g128((const uint16_t*)ti.ptr, e.rows, e.cols, qbuf.data(), sbbuf.data(), nthreads);
+            quantize_i4_gn((const uint16_t*)ti.ptr, e.rows, e.cols, e.group_size, qbuf.data(), sbbuf.data(), nthreads);
             write_all(fd, qbuf.data(), qbuf.size());
             wpos += e.data_bytes;
             pad_to(fd, wpos, e.sb_offset);
             write_all(fd, sbbuf.data(), (size_t)e.sb_bytes);
             wpos += e.sb_bytes;
-        } else if (e.dtype == mg::MGQ_I8_G128) {
+        } else if (e.dtype == mg::MGQ_I8_G128 || e.dtype == mg::MGQ_I8_G256) {
             qbuf.resize((size_t)e.data_bytes);
             sbbuf.resize((size_t)(e.sb_bytes / 2));
-            quantize_i8_g128((const uint16_t*)ti.ptr, e.rows, e.cols, (int8_t*)qbuf.data(), sbbuf.data(), nthreads);
+            quantize_i8_gn((const uint16_t*)ti.ptr, e.rows, e.cols, e.group_size, (int8_t*)qbuf.data(), sbbuf.data(), nthreads);
             write_all(fd, qbuf.data(), qbuf.size());
             wpos += e.data_bytes;
             pad_to(fd, wpos, e.sb_offset);

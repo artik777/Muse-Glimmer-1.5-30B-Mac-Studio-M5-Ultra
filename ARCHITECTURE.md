@@ -29,17 +29,17 @@ Implemented in [`shaders/mg_common.h`](shaders/mg_common.h), [`shaders/mg_ops.me
 
 ---
 
-## 3. `MGQ4 v2` Quantized Weight Format (`src/mgq_format.hpp`)
+## 3. `MGQ4 v3` (`G256`) & `MGQ4 v2` (`G128`) Quantized Weight Formats (`src/mgq_format.hpp`)
 
-Single-file 256-byte aligned container produced by our 36-core native C++20 quantizer [`tools/quantize_mgq.cpp`](tools/quantize_mgq.cpp) (`4.59 s` target / `0.44 s` assistant):
+Single-file 256-byte aligned container produced by our 36-core native C++20 quantizer [`tools/quantize_mgq.cpp`](tools/quantize_mgq.cpp) (`4.55 s` target / `0.44 s` assistant):
 
-| Tensor Group | Format | Precision / Layout | Role |
+| Tensor Group | `MGQ4v3` (`--g256`, Recommended) | `MGQ4v2` (`G128`, Legacy) | Role |
 |---|---|---|---|
-| Target `q/gate/o/mlp` projections | `MGQ_I4_G128` | 5-point MSE-clipped signed `int4b_format` (`4.125 bpw`), transposed `half[K/128, N]` scales | Zero-SRAM zero-barrier HW NAX (`806.5 GB/s`) |
-| Target `k_proj`, `v_proj`, `lm_head` | `MGQ_I8_G128` | Zero-barrier HW `int8_t` + transposed `half[K/128, N]` (`8.125 bpw`) | `791.1 GB/s` HW NAX; exact target logits & KV projections |
-| Target `lm_head_draft.weight` | `MGQ_I4_G128` | `0.69 GiB` 4-bit projection copy | Ultra-fast DFlash-2 draft logits |
-| Target `embed_tokens` & norms | `MGQ_BF16` | Exact BF16 | Lossless token lookup & norms |
-| DFlash-2 Assistant linears & conv proj | `MGQ_I4_G128` + `MGQ_I8_G128` (`df_sel_proj`) | 5-layer `Q/K/V/O/MLP/fc/aconv_proj/mconv_proj` | `1.48 GiB` total drafter footprint |
+| Target `q/gate/o/mlp` projections | `MGQ_I4_G256` (7-pt MSE-clipped `int4b_format`, `4.0625 bpw`, `half[K/256, N]`) | `MGQ_I4_G128` (`4.125 bpw`, `half[K/128, N]`) | Zero-SRAM zero-barrier HW NAX (`BK=256` halves inner-loop scale ops & lifts prefill to `1,255.8 tok/s`!) |
+| Target `k_proj`, `v_proj`, `lm_head` | `MGQ_I8_G256` (`8.0625 bpw`, `half[K/256, N]`) | `MGQ_I8_G128` (`8.125 bpw`) | Exact target logits & KV projections (`SK=1` on `lm_head`) |
+| Target `lm_head_draft.weight` | `MGQ_I4_G256` (`0.68 GiB`) | `MGQ_I4_G128` (`0.69 GiB`) | Ultra-fast DFlash-2 draft logits (`SK=1`) |
+| Target `embed_tokens` & norms | `MGQ_BF16` | `MGQ_BF16` | Lossless token lookup & norms |
+| DFlash-2 Assistant linears & conv proj | `MGQ_I4_G256` + `MGQ_I8_G256` (`df_sel_proj`, `1.46 GiB`) | `MGQ_I4_G128` + `MGQ_I8_G128` (`1.48 GiB`) | 5-layer `Q/K/V/O/MLP/fc/aconv_proj/mconv_proj` (all `W4A8`!) |
 
 ---
 
@@ -52,17 +52,21 @@ Single-file 256-byte aligned container produced by our 36-core native C++20 quan
 
 ## 5. Speculative Execution Pipeline (`DFlash-2` + Adaptive Tree + Multi-Slot `C=4/C=8`)
 
-1. **Verify Command Buffer (`M=16` for `C=1`, `M=16×C` for `C=2..8`, concurrent encoder):**
-   - **`C=1` (`M=16`) — Full Native Hardware `W4A8_G128` + `W8A8_G128` NAX (`25.78 ms` for 52 layers + `LM_head`!):** Every producer kernel (`mg_rms_norm_gemma_i8`, `mg_post_norm_add_pre_norm_i8`, `mg_attn_reduce_gated_i8`, `mg_splitk_reduce_swiglu_i8`) quantizes activations on-the-fly per 128-element group (`1 simdgroup = 32 lanes × 4 = 128 elements`, **zero threadgroup barriers, zero extra dispatches**, `float32` group scales in `16 KiB` L1-resident `buf_act_sc`) directly into `int8_t` (`2×` less activation DRAM). All 52 layers (`q/gate/o/mlp_gate/mlp_up/mlp_down` in `int8_t × int4b_format → int32_t`, `k/v/lm_head` in `int8_t × int8_t → int32_t`) execute on Metal 4 integer NAX `16×64×128 sg4` with **`64/64` bit-exact greedy parity** vs plain `BF16`-activation `M=1` GEMV!
-   - **`C=2..8` (`M=32..128`) — Optimal `W4A16` `32×32×128 sg2 Split-K` NAX (`65.33 ms` `C=4`, `122.64 ms` `C=8`):** At `M >= 32`, `32×32×128 sg2` (`64` threads/TG, `2×` occupancy, `62.3 TFLOPS`) outperforms `W4A8` `32×64 sg4` (`70.07 ms` on `C=4`) across `Q/Gate`, `O_proj`, `MLP Gate+Up` (fused `mg_splitk_reduce_swiglu`), and `MLP Down`, plus `16×64×128 SK=4` on `K/V`.
-   - Taps hidden states at `target_layer_ids = [1, 13, 25, 37, 49]` into `df_taps` (`5 × 6656`) and runs Metal 4 NAX `32×32` FlashAttention (`>= 512` ctx).
-   - Computes target `lm_head` (`W8A8_G128` `SK=2` + fused `mg_splitk_reduce_argmax` for `C=1`; `32×32×128` + `mg_softcap_argmax` for `C>1`).
+1. **Zero-Bubble `MTLEvent` Pipelined Verify Command Buffer (`M=16` for `C=1`, `M=16×C` for `C=2..8`, `commandBufferWithUnretainedReferences`):**
+   - **Zero-Bubble Draft → Verify GPU Pipelining:** `cb_draft` writes `df_out_tree` on GPU, signals `pipe_event`, and commits **without `[cb_draft waitUntilCompleted]`**. `cb_verify` encodes `[cb encodeWaitForEvent:pipe_event]` and reads `tokens`, `depth`, and `anc_mask` directly from `df_out_tree` on GPU — completely hiding `~0.6 ms` of Verify CPU encoding behind Draft GPU execution (`0.34 ms/step` total CPU overhead!).
+   - **`C=1` (`M=16`) — Full Native Hardware `W4A8_G256` / `W8A8_G256` (or `G128`) NAX (`23.22 ms` GPU for 52 layers + `LM_head`!):**
+     - Every producer kernel (`mg_rms_norm_gemma_i8_g256`, `mg_post_norm_add_pre_norm_i8_g256`, `mg_attn_gqa16_fused_i8`, `mg_splitk_reduce_swiglu_i8_g256`) quantizes activations on-the-fly per 256-element group (`1 simdgroup = 32 lanes × 8`, zero barriers, `float32` group scales) directly into `int8_t`.
+     - **Fused Target Split-K QKV + QK-Norm + RoPE + KV write (`mg_sk_reduce_qk_rope_kv` / `_i8`):** eliminates 156 reduce dispatches + 52 barriers/step.
+     - **Logical-Position-Aligned 256-TG Single-Pass Fused Short-Context Attention + Sigmoid Gate + `I8_G256`/`I8_G128` (`mg_attn_gqa16_fused_i8` / `_kv8` for `eff_len < 512`):** 4 simdgroups/TG split keys by fixed 16-token logical position blocks `((lpos >> 4) & 3) == sg`, eliminating 52 MB `part_o` DRAM writes + 52 barriers + 52 reduce dispatches while guaranteeing **100% bit-exact softmax reduction order** between `M=1` sequential decode and `M=16` speculative tree verify (`640/640` exact parity across 5 prompts × 2 models!).
+     - **Exact-Divisor `MLP Gate+Up` `SK=2` (`G256` → 13 groups/TG exact!) / `SK=4` (`G128`), `MLP Down` `SK=8` (`G256`) / `SK=16` (`G128`), and `SK=1` `lm_head`** (3,156 N-tiles already saturate 80 cores 40×, halving `buf_sk_part` traffic `25.8 → 12.9 MB`).
+   - **`C=2..8` (`M=32..128`) — Optimal `W4A16` `32×32×256` / `32×32×128 sg2 Split-K` NAX:** Achieves **`610.26 tok/s`** `C=4` Code, **`892.64 tok/s`** `C=4` Code Edit, **`665.63 tok/s`** `C=8` Code, **`964.19 tok/s`** `C=8` Code Edit, and **`1,255.8 tok/s`** dense 28B prefill!
+   - **Exact Lossless Speculative Tree Sampling (`--temp`, `--top-p`, `--top-k`, `--seed`):** Computes GPU Top-64 target logits (`mg_sk_reduce_topk64_p1`/`_p2`), builds temperature-calibrated DFlash-2 trees (`mg_df_tree_build`), and performs position-keyed exact target distribution sampling (`sample_top64`), verified **`64 / 64` bit-exact** against plain `M=1` sampling!
 2. **Exact Lossless Tree Walk + Smart `10→8-Gram` Prompt-Copy (CPU):**
-   - Walks the verified 15-node tree along exact target argmax matches (`1..16` tokens committed per step).
-   - Enters zero-draft Prompt-Copy mode only on a `10-gram` match inside the prompt (preventing false triggers on long generative code), then allows `8-gram` continuation while `copy_streak >= 1` (`542.0 tok/s` `C=1` Edit, `860.9 tok/s` `C=4` Edit, `915.1 tok/s` `C=8` Edit).
-3. **Merged Batched Context-Update + Draft Command Buffer (`4.33–4.42 ms` `C=1`, `4.88 ms` @ 17K, `3.4–10.7 ms` `C=4`):**
-   - Compacts any non-contiguous winning tree rows in KV caches (`mg_compact_kv_layer` / `_i8`), gathers all active slots' winning tap rows via `mg_gather_df_taps`, and runs **one batched `df_fc` + 5-layer K/V context update** (`encode_df_context_update_batch`).
-   - Runs all 5 DFlash-2 draft layers + `lm_head_draft` + `df_sel_proj` in native **`W4A8_G128` / `W8A8_G128`** (`mg_df_conv_prep_i8`, `mg_df_attn_i8`, and **Metal 4 NAX `32×32` `mg_df_attn_nax_split` + `mg_df_attn_reduce_i8`** for `eff_len >= 512`, cutting long-context draft attention by `~3.5×`!), fused top-k, and GPU Adaptive 15-Node Backbone-First Tree Builder (`mg_df_tree_build`).
+   - Walks the verified 15-node tree along exact target argmax (or sampled token) matches (`1..16` tokens committed per step).
+   - Enters zero-draft Prompt-Copy mode only on a `10-gram` match inside the prompt (preventing false triggers on long generative code), then allows `8-gram` continuation while `copy_streak >= 1` (`556.7 tok/s` `C=1` Edit, `892.6 tok/s` `C=4` Edit, `964.2 tok/s` `C=8` Edit).
+3. **Turbo Merged Context-Update + Draft Command Buffer (`3.68 ms` GPU `C=1`, `4.06 ms` GPU @ 16K!):**
+   - Compacts any non-contiguous winning tree rows in KV caches (`mg_compact_kv_layer` / `_i8`), gathers winning tap rows, and runs `df_fc` + 5-layer K/V context update (with exact 32-row padded `stride_rows` for zero cross-layer overlap!).
+   - Runs all 5 DFlash-2 draft layers + `SK=1` `lm_head_draft` + `df_sel_proj` in native **`W4A8_G256` / `W8A8_G256`** — including fused `mg_rms_norm_bf16_i8_g256` (enabling `W4A8` on all 10 `aconv_proj`/`mconv_proj`), `mg_sk_reduce_df_qk_norm_rope_kv` (-15 dispatches, -5 barriers), `mg_sk_reduce_df_conv_finish_add` (-10 dispatches, -10 barriers), `df_mlp_sk=2`, **Metal 4 NAX `32×32` `mg_df_attn_nax_split`** for `eff_len >= 512`, race-free Top-K (`win_i`), and GPU Adaptive 15-Node Backbone-First Tree Builder (`mg_df_tree_build`).
 
 ---
 

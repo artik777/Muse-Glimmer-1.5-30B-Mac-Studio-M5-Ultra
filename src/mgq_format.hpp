@@ -16,6 +16,8 @@ enum MgqDtype : uint32_t {
     MGQ_Q8_G64  = 2, // affine uint8 [N, K]   + half2(scale, bias) [N, K/64]
     MGQ_I4_G128 = 3, // HW int4b_format signed [-8..+7] [N, K/2] + half scale [K/128, N] (4.125 bpw, zero-barrier NAX!)
     MGQ_I8_G128 = 4, // HW int8_t signed [-127..+127]   [N, K]   + half scale [K/128, N] (8.125 bpw, zero-barrier NAX!)
+    MGQ_I4_G256 = 5, // HW int4b_format signed [-8..+7] [N, K/2] + half scale [K/256, N] (4.0625 bpw, BK=256 Apple M5+ NAX!)
+    MGQ_I8_G256 = 6, // HW int8_t signed [-127..+127]   [N, K]   + half scale [K/256, N] (8.0625 bpw, BK=256 Apple M5+ NAX!)
 };
 
 struct MgqHeader {

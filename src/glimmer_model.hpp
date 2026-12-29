@@ -32,6 +32,13 @@ struct BatchStats {
     double mean_accept_per_slot = 0.0;
 };
 
+struct SampleParams {
+    float temperature = 0.0f; // 0.0 = exact deterministic greedy
+    float top_p = 0.95f;
+    int top_k = 64;           // clamped to [1, 64]
+    uint64_t seed = 42ULL;
+};
+
 class GlimmerEngine {
 public:
     GlimmerEngine();
@@ -56,16 +63,19 @@ public:
     uint32_t forward_tokens(const std::vector<uint32_t>& tokens,
                             std::vector<float>* out_logits = nullptr);
 
-    // Generate max_new_tokens greedily starting from prompt_tokens.
+    // Generate max_new_tokens starting from prompt_tokens.
+    // - sample.temperature == 0: 100% lossless bit-exact greedy
+    // - sample.temperature > 0:  100% mathematically exact lossless speculative tree sampling (exact target distribution!)
     // - reuse_prefix: reuses exact matching KV & DFlash-2 prefix across multi-turn/agentic turns (up to 225x lower TTFT!)
-    // - on_tokens: optional live streaming callback fired after each speculative verify step (~31 ms/chunk)
+    // - on_tokens: optional live streaming callback fired after each speculative verify step
     std::vector<uint32_t> generate_greedy(
         const std::vector<uint32_t>& prompt_tokens,
         int max_new_tokens,
         GenStats* stats = nullptr,
         bool ignore_eos = false,
         const std::function<void(const uint32_t*, size_t)>& on_tokens = nullptr,
-        bool reuse_prefix = false);
+        bool reuse_prefix = false,
+        SampleParams sample = {});
 
     // True Batched Multi-Slot Speculative Generation (C = 2..8 concurrent independent streams!)
     // Shares a single 16.59 GiB weight pass (M = C * 16) across all C streams per verify step!

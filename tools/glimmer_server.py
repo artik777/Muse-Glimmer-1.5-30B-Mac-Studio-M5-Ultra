@@ -460,16 +460,23 @@ def make_handler(worker, model_name):
 
 
 def main():
+    v3_m = os.path.join(DEFAULT_MODELS, "Muse-Glimmer-1.5-30B-DERISKED-MGQ4v3.bin")
+    v3_d = os.path.join(DEFAULT_MODELS, "Muse-Glimmer-1.5-30B-assistant-MGQ4v3.bin")
+    use_v3 = os.path.exists(v3_m) and os.path.exists(v3_d)
+    def_m = v3_m if use_v3 else os.path.join(DEFAULT_MODELS, "Muse-Glimmer-1.5-30B-DERISKED-MGQ4v2.bin")
+    def_d = v3_d if use_v3 else os.path.join(DEFAULT_MODELS, "Muse-Glimmer-1.5-30B-assistant-MGQ4v2.bin")
+    def_n = "Muse-Glimmer-1.5-30B-DERISKED-MGQ4v3" if use_v3 else "Muse-Glimmer-1.5-30B-DERISKED-MGQ4v2"
+
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=18890)
-    ap.add_argument("--model", default=os.path.join(DEFAULT_MODELS, "Muse-Glimmer-1.5-30B-DERISKED-MGQ4v2.bin"))
-    ap.add_argument("--drafter", default=os.path.join(DEFAULT_MODELS, "Muse-Glimmer-1.5-30B-assistant-MGQ4v2.bin"))
+    ap.add_argument("--model", default=def_m)
+    ap.add_argument("--drafter", default=def_d)
     ap.add_argument("--tokenizer", default=os.path.join(DEFAULT_MODELS, "Muse-Glimmer-1.5-30B-DERISKED"))
     ap.add_argument("--ctx", type=int, default=32768)
     ap.add_argument("--max-batch", type=int, default=8)
     ap.add_argument("--batch-window-ms", type=float, default=15.0)
-    ap.add_argument("--model-name", default="Muse-Glimmer-1.5-30B-DERISKED-MGQ4v2")
+    ap.add_argument("--model-name", default=def_n)
     args = ap.parse_args()
 
     worker = GlimmerWorker(

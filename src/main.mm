@@ -42,6 +42,7 @@ int main(int argc, char** argv) {
     bool ignore_eos = false;
     bool dump_top5 = false;
     bool worker_mode = false;
+    mg::SampleParams sample{};
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -52,6 +53,10 @@ int main(int argc, char** argv) {
         else if (a == "--max-tokens" && i + 1 < argc) max_tokens = std::atoi(argv[++i]);
         else if (a == "--batch" && i + 1 < argc) batch_c = std::atoi(argv[++i]);
         else if (a == "--ctx" && i + 1 < argc) max_ctx = (uint32_t)std::stoul(argv[++i]);
+        else if (a == "--temp" && i + 1 < argc) sample.temperature = std::strtof(argv[++i], nullptr);
+        else if (a == "--top-p" && i + 1 < argc) sample.top_p = std::strtof(argv[++i], nullptr);
+        else if (a == "--top-k" && i + 1 < argc) sample.top_k = std::atoi(argv[++i]);
+        else if (a == "--seed" && i + 1 < argc) sample.seed = std::strtoull(argv[++i], nullptr, 10);
         else if (a == "--ignore-eos") ignore_eos = true;
         else if (a == "--top5") dump_top5 = true;
         else if (a == "--worker") worker_mode = true;
@@ -163,7 +168,7 @@ int main(int argc, char** argv) {
     }
 
     mg::GenStats st{};
-    auto gen = engine.generate_greedy(prompt, max_tokens, &st, ignore_eos);
+    auto gen = engine.generate_greedy(prompt, max_tokens, &st, ignore_eos, nullptr, false, sample);
     printf("\n=== Result ===\n");
     printf("Prompt: %d tok | TTFT: %.1f ms | Prefill: %.1f tok/s | Decode: %.2f tok/s (%d tok | steps=%d | accept=%.2f tok/step)\n",
            st.prompt_tokens, st.ttft_ms, st.prefill_tps, st.decode_tps, st.gen_tokens, st.spec_steps, st.mean_accept);

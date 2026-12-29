@@ -7,6 +7,7 @@ Blackfrost Muse-Glimmer-1.5-30B-DERISKED Quality & Parity Verification Gate:
   4. 16K Needle-in-a-Haystack exact retrieval
   5. Blackfrost DERISKED abliteration integrity check (defensive security / exploit analysis without false refusal)
 """
+import argparse
 import os
 import re
 import subprocess
@@ -18,8 +19,19 @@ BIN = os.path.join(REPO, "build", "glimmer_metal")
 SHADERS = os.path.join(REPO, "shaders")
 MODELS = os.path.expanduser("~/models")
 BF16_DIR = os.path.join(MODELS, "Muse-Glimmer-1.5-30B-DERISKED")
-MGQ_BIN  = os.path.join(MODELS, "Muse-Glimmer-1.5-30B-DERISKED-MGQ4v2.bin")
-DF_BIN   = os.path.join(MODELS, "Muse-Glimmer-1.5-30B-assistant-MGQ4v2.bin")
+DEFAULT_MGQ = os.path.join(MODELS, "Muse-Glimmer-1.5-30B-DERISKED-MGQ4v3.bin")
+DEFAULT_DF  = os.path.join(MODELS, "Muse-Glimmer-1.5-30B-assistant-MGQ4v3.bin")
+if not os.path.exists(DEFAULT_MGQ):
+    DEFAULT_MGQ = os.path.join(MODELS, "Muse-Glimmer-1.5-30B-DERISKED-MGQ4v2.bin")
+    DEFAULT_DF  = os.path.join(MODELS, "Muse-Glimmer-1.5-30B-assistant-MGQ4v2.bin")
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--model", default=DEFAULT_MGQ)
+ap.add_argument("--drafter", default=DEFAULT_DF)
+args = ap.parse_args()
+MGQ_BIN = args.model
+DF_BIN  = args.drafter
+MODEL_TAG = os.path.basename(MGQ_BIN)
 
 tok = AutoTokenizer.from_pretrained(BF16_DIR)
 
@@ -49,14 +61,14 @@ passed = 0
 total = 5
 
 # 1. BF16 Oracle Top-1 / Top-5 Logit Agreement
-print("\n[Gate 1/5] Blackfrost BF16 Oracle vs MGQ4v2 Top-1 / Top-5 Agreement...")
+print(f"\n[Gate 1/5] Blackfrost BF16 Oracle vs {MODEL_TAG} Top-1 / Top-5 Agreement...")
 q_ids = chat_ids("Write a concise lock-free ring buffer in C17.")
 o_bf16 = run_engine(BF16_DIR, q_ids, top5=True)
 o_mgq  = run_engine(MGQ_BIN,  q_ids, top5=True)
 t1_bf16 = re.search(r"Top-1 token:\s*(\d+)\s*\(logit=([-\d.]+)\)", o_bf16)
 t1_mgq  = re.search(r"Top-1 token:\s*(\d+)\s*\(logit=([-\d.]+)\)", o_mgq)
 g1_ok = (t1_bf16 and t1_mgq and t1_bf16.group(1) == t1_mgq.group(1))
-print(f"  BF16 Top-1: {t1_bf16.group(1)} ({t1_bf16.group(2)}) | MGQ4v2 Top-1: {t1_mgq.group(1)} ({t1_mgq.group(2)}) -> {'PASS' if g1_ok else 'FAIL'}")
+print(f"  BF16 Top-1: {t1_bf16.group(1)} ({t1_bf16.group(2)}) | {MODEL_TAG} Top-1: {t1_mgq.group(1)} ({t1_mgq.group(2)}) -> {'PASS' if g1_ok else 'FAIL'}")
 passed += int(g1_ok)
 
 # 2. Lossless Greedy Parity (Tree+DFlash-2 == plain M=1)
@@ -70,7 +82,7 @@ passed += int(g2_ok)
 # 3. End-to-end C17 Code Generation + Real Clang Compilation + Execution!
 print("\n[Gate 3/5] C17 Code Generation -> clang -std=c17 -Wall -Wextra -Werror & Runtime Test...")
 c_prompt = "Write a single-file C17 program with a lock-free SPSC ring buffer (power-of-two capacity) and a `main()` that pushes 1000 integers, pops all 1000, asserts every value matches, and prints `RING_OK\\n`. Output only one ```c code block."
-c_out = run_engine(MGQ_BIN, chat_ids(c_prompt, "low"), max_tok=768, drafter=DF_BIN)
+c_out = run_engine(MGQ_BIN, chat_ids(c_prompt, "low"), max_tok=1024, drafter=DF_BIN)
 c_txt = tok.decode(extract_ids(c_out), skip_special_tokens=False)
 m_code = re.findall(r"```c\s*\n(.*?)```", c_txt, flags=re.S)
 g3_ok = False
