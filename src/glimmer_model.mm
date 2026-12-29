@@ -745,18 +745,19 @@ struct GlimmerEngine::Impl {
             }
             barrier();
 
-            // CONCURRENT SK=8 MLP gate + up -> FUSED Split-K SwiGLU (+ I8_G128 quant!)
-            constexpr NSUInteger kDfMlpPart = 8ULL * 16ULL * MG_INTERMEDIATE * sizeof(float);
+            // CONCURRENT SK=4 MLP gate + up -> FUSED Split-K SwiGLU (+ I8_G128 quant, 2x less partial DRAM!)
+            const uint32_t df_mlp_sk = use_df_w4a8 ? 4u : 8u;
+            const NSUInteger kDfMlpPart = (NSUInteger)df_mlp_sk * 16ULL * MG_INTERMEDIATE * sizeof(float);
             if (use_df_w4a8) {
-                encode_w4a8_sk_raw(enc, df_c16, 0, buf_act_sc, 0, dl.mlp_gate, 0,          B, MG_INTERMEDIATE, MG_HIDDEN, 8u);
-                encode_w4a8_sk_raw(enc, df_c16, 0, buf_act_sc, 0, dl.mlp_up,   kDfMlpPart, B, MG_INTERMEDIATE, MG_HIDDEN, 8u);
+                encode_w4a8_sk_raw(enc, df_c16, 0, buf_act_sc, 0, dl.mlp_gate, 0,          B, MG_INTERMEDIATE, MG_HIDDEN, df_mlp_sk);
+                encode_w4a8_sk_raw(enc, df_c16, 0, buf_act_sc, 0, dl.mlp_up,   kDfMlpPart, B, MG_INTERMEDIATE, MG_HIDDEN, df_mlp_sk);
             } else {
-                encode_q4_sk_raw(enc, df_c16, 0, dl.mlp_gate, 0,          MG_INTERMEDIATE, MG_HIDDEN, 8u);
-                encode_q4_sk_raw(enc, df_c16, 0, dl.mlp_up,   kDfMlpPart, MG_INTERMEDIATE, MG_HIDDEN, 8u);
+                encode_q4_sk_raw(enc, df_c16, 0, dl.mlp_gate, 0,          MG_INTERMEDIATE, MG_HIDDEN, df_mlp_sk);
+                encode_q4_sk_raw(enc, df_c16, 0, dl.mlp_up,   kDfMlpPart, MG_INTERMEDIATE, MG_HIDDEN, df_mlp_sk);
             }
             barrier();
             if (use_df_w4a8) {
-                MgGemmArgs ga{B, MG_INTERMEDIATE, MG_HIDDEN, 8u};
+                MgGemmArgs ga{B, MG_INTERMEDIATE, MG_HIDDEN, df_mlp_sk};
                 [enc setComputePipelineState:pso_sk_reduce_swiglu_i8];
                 [enc setBuffer:buf_sk_part offset:0 atIndex:0];
                 [enc setBuffer:buf_sk_part offset:kDfMlpPart atIndex:1];
@@ -2389,7 +2390,7 @@ std::vector<uint32_t> GlimmerEngine::generate_greedy(
                 const NSUInteger elem_sz = 4ULL;
                 const NSUInteger kQPartBytes   = 4ULL * chunk * MG_Q_DIM * elem_sz;
                 const NSUInteger kKvPartBytes  = 8ULL * chunk * MG_KV_DIM * elem_sz;
-                const uint32_t mlp_sk = 8u;
+                const uint32_t mlp_sk = use_w4a8 ? 4u : 8u;
                 const NSUInteger kMlpPartBytes = (NSUInteger)mlp_sk * chunk * MG_INTERMEDIATE * elem_sz;
                 for (uint32_t l = 0; l < MG_LAYERS; ++l) {
                     const auto& lw = impl_->layers[l];

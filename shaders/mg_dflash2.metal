@@ -1049,9 +1049,9 @@ void mg_df_tree_build(
             n_out = 16u;
             use_branch_tree = 0u;
         } else {
-            // Tier 3: Reasoning (T=1.0) vs High-Entropy Free-Form Prose (calibrated T=2.0)!
+            // Tier 3: Medium-entropy reasoning (T=1.0) vs High-Entropy Free-Form Prose (calibrated T=1.8 when e_chain < 2.5)!
             n_out = 16u;
-            branch_inv_t = 1.0f;
+            branch_inv_t = (e_chain < 2.5f) ? 0.5556f : 1.0f;
             use_branch_tree = 1u;
         }
     }
