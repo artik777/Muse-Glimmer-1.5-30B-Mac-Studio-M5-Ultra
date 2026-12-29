@@ -1024,4 +1024,281 @@ void mg_i4_g128_hw_nax_64x64(
         }
     }
 }
+
+// =============================================================================
+// 8. MGQ_I8_G128: Zero-SRAM Zero-Barrier Hardware int8_t NAX + 128-bit GEMV!
+//    W_i8:   [N, K] int8_t signed [-127..+127]
+//    W_sc_T: [K/128, N] half scales (transposed [G, N] for coalesced NAX loads!)
+// =============================================================================
+inline float i8_dot4(uint w, float4 x) {
+    char4 c = as_type<char4>(w);
+    return dot(x, float4(float(c.x), float(c.y), float(c.z), float(c.w)));
+}
+
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void mg_i8_g128_gemv(
+    device const bfloat* x [[buffer(0)]],
+    device const uint4* W_q [[buffer(1)]],   // [N, K/16] uint4 (16 int8/chunk)
+    device const half* W_sc_T [[buffer(2)]], // [K/128, N] half
+    device bfloat* y [[buffer(3)]],
+    constant MgGemmArgs& a [[buffer(4)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint n0 = tg_id * 16u + sg * 2u;
+    if (n0 >= a.N) return;
+
+    const uint K16 = a.K >> 4;
+    device const uint4* x8 = reinterpret_cast<device const uint4*>(x);
+    device const uint4* q0 = W_q + ulong(n0)      * K16;
+    device const uint4* q1 = W_q + ulong(n0 + 1u) * K16;
+
+    float a0 = 0.0f, a1 = 0.0f;
+    for (uint c = lane; c < K16; c += 32u) {
+        const uint g = c >> 3; // 8 chunks of 16 = 128 weights/group
+        const uint4 w0 = q0[c];
+        const uint4 w1 = q1[c];
+        const float sc0 = float(W_sc_T[ulong(g) * a.N + n0]);
+        const float sc1 = float(W_sc_T[ulong(g) * a.N + n0 + 1u]);
+
+        const uint xb = c << 1;
+        uint4 xu0 = x8[xb], xu1 = x8[xb + 1u];
+        float4 xf0 = float4(float2(as_type<bfloat2>(xu0.x)), float2(as_type<bfloat2>(xu0.y)));
+        float4 xf1 = float4(float2(as_type<bfloat2>(xu0.z)), float2(as_type<bfloat2>(xu0.w)));
+        float4 xf2 = float4(float2(as_type<bfloat2>(xu1.x)), float2(as_type<bfloat2>(xu1.y)));
+        float4 xf3 = float4(float2(as_type<bfloat2>(xu1.z)), float2(as_type<bfloat2>(xu1.w)));
+
+        float d0 = i8_dot4(w0.x, xf0) + i8_dot4(w0.y, xf1) + i8_dot4(w0.z, xf2) + i8_dot4(w0.w, xf3);
+        float d1 = i8_dot4(w1.x, xf0) + i8_dot4(w1.y, xf1) + i8_dot4(w1.z, xf2) + i8_dot4(w1.w, xf3);
+        a0 = fma(d0, sc0, a0);
+        a1 = fma(d1, sc1, a1);
+    }
+    a0 = simd_sum(a0);
+    a1 = simd_sum(a1);
+    if (lane == 0u) { y[n0] = bfloat(a0); y[n0 + 1u] = bfloat(a1); }
+}
+
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void mg_i8_g128_lm_head(
+    device const bfloat* x [[buffer(0)]],
+    device const uint4* W_q [[buffer(1)]],
+    device const half* W_sc_T [[buffer(2)]],
+    device float* logits [[buffer(3)]],
+    constant MgGemmArgs& a [[buffer(4)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint n0 = tg_id * 16u + sg * 2u;
+    if (n0 >= a.N) return;
+
+    const uint K16 = a.K >> 4;
+    device const uint4* x8 = reinterpret_cast<device const uint4*>(x);
+    device const uint4* q0 = W_q + ulong(n0)      * K16;
+    device const uint4* q1 = W_q + ulong(n0 + 1u) * K16;
+
+    float a0 = 0.0f, a1 = 0.0f;
+    for (uint c = lane; c < K16; c += 32u) {
+        const uint g = c >> 3;
+        const uint4 w0 = q0[c];
+        const uint4 w1 = q1[c];
+        const float sc0 = float(W_sc_T[ulong(g) * a.N + n0]);
+        const float sc1 = float(W_sc_T[ulong(g) * a.N + n0 + 1u]);
+
+        const uint xb = c << 1;
+        uint4 xu0 = x8[xb], xu1 = x8[xb + 1u];
+        float4 xf0 = float4(float2(as_type<bfloat2>(xu0.x)), float2(as_type<bfloat2>(xu0.y)));
+        float4 xf1 = float4(float2(as_type<bfloat2>(xu0.z)), float2(as_type<bfloat2>(xu0.w)));
+        float4 xf2 = float4(float2(as_type<bfloat2>(xu1.x)), float2(as_type<bfloat2>(xu1.y)));
+        float4 xf3 = float4(float2(as_type<bfloat2>(xu1.z)), float2(as_type<bfloat2>(xu1.w)));
+
+        float d0 = i8_dot4(w0.x, xf0) + i8_dot4(w0.y, xf1) + i8_dot4(w0.z, xf2) + i8_dot4(w0.w, xf3);
+        float d1 = i8_dot4(w1.x, xf0) + i8_dot4(w1.y, xf1) + i8_dot4(w1.z, xf2) + i8_dot4(w1.w, xf3);
+        a0 = fma(d0, sc0, a0);
+        a1 = fma(d1, sc1, a1);
+    }
+    a0 = simd_sum(a0);
+    a1 = simd_sum(a1);
+    if (lane == 0u) { logits[n0] = a0; logits[n0 + 1u] = a1; }
+}
+
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void mg_i8_g128_hw_nax_16x64_sk(
+    device bfloat* A [[buffer(0)]],
+    device int8_t* W_i8 [[buffer(1)]],
+    device const half* W_sc_T [[buffer(2)]],
+    device float* partial [[buffer(3)]], // [SK, M, N]
+    constant MgGemmArgs& a [[buffer(4)]],
+    uint3 tg [[threadgroup_position_in_grid]])
+{
+    using namespace mpp::tensor_ops;
+    const int n0 = int(tg.x) * 64;
+    const int m0 = int(tg.y) * 16;
+    const int sp = int(tg.z);
+    if (m0 >= int(a.M) || n0 >= int(a.N)) return;
+
+    const uint G = a.K >> 7;
+    const uint g_per_sp = (G + a.split_k - 1u) / a.split_k;
+    const uint g0 = uint(sp) * g_per_sp;
+    const uint g1 = min(G, g0 + g_per_sp);
+
+    auto tA = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(A, dextents<int32_t, 2>(int32_t(a.K), int32_t(a.M)));
+    auto tB = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(W_i8, dextents<int32_t, 2>(int32_t(a.K), int32_t(a.N)));
+
+    constexpr auto desc0 = matmul2d_descriptor(16, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply);
+    constexpr auto desc1 = matmul2d_descriptor(16, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc0, execution_simdgroups<4>> op0;
+    matmul2d<desc1, execution_simdgroups<4>> op1;
+
+    auto sA0 = tA.slice<64, 16>(0, m0);
+    auto sB0 = tB.slice<64, 64>(0, n0);
+    auto accTile = op0.get_destination_cooperative_tensor<decltype(sA0), decltype(sB0), float>();
+    auto gTile   = op0.get_destination_cooperative_tensor<decltype(sA0), decltype(sB0), float>();
+
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < accTile.get_capacity(); ++i)
+        if (accTile.is_valid_element(i)) accTile[i] = 0.0f;
+
+    for (uint g = g0; g < g1; ++g) {
+        int k = int(g << 7);
+        auto sA_a = tA.slice<64, 16>(k, m0);
+        auto sB_a = tB.slice<64, 64>(k, n0);
+        op0.run(sA_a, sB_a, gTile);
+        auto sA_b = tA.slice<64, 16>(k + 64, m0);
+        auto sB_b = tB.slice<64, 64>(k + 64, n0);
+        op1.run(sA_b, sB_b, gTile);
+
+        device const half* sc_row = W_sc_T + ulong(g) * a.N + uint(n0);
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < accTile.get_capacity(); ++i) {
+            if (accTile.is_valid_element(i)) {
+                auto idx = accTile.get_multidimensional_index(i);
+                accTile[i] = fma(gTile[i], float(sc_row[idx[0]]), accTile[i]);
+            }
+        }
+    }
+
+    device float* dst = partial + ulong(sp) * a.M * a.N;
+    auto tOut = tensor<device float, dextents<int32_t, 2>, tensor_inline>(dst, dextents<int32_t, 2>(int32_t(a.N), int32_t(a.M)));
+    accTile.store(tOut.slice<64, 16>(n0, m0));
+}
+
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void mg_i8_g128_hw_nax_64x64(
+    device bfloat* A [[buffer(0)]],
+    device int8_t* W_i8 [[buffer(1)]],
+    device const half* W_sc_T [[buffer(2)]],
+    device bfloat* C [[buffer(3)]],
+    constant MgGemmArgs& a [[buffer(4)]],
+    uint2 tg [[threadgroup_position_in_grid]])
+{
+    using namespace mpp::tensor_ops;
+    const int n0 = int(tg.x) * 64;
+    const int m0 = int(tg.y) * 64;
+    if (m0 >= int(a.M) || n0 >= int(a.N)) return;
+    const uint G = a.K >> 7;
+
+    auto tA = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(A, dextents<int32_t, 2>(int32_t(a.K), int32_t(a.M)));
+    auto tB = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(W_i8, dextents<int32_t, 2>(int32_t(a.K), int32_t(a.N)));
+
+    constexpr auto desc0 = matmul2d_descriptor(64, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply);
+    constexpr auto desc1 = matmul2d_descriptor(64, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc0, execution_simdgroups<4>> op0;
+    matmul2d<desc1, execution_simdgroups<4>> op1;
+
+    auto sA0 = tA.slice<64, 64>(0, m0);
+    auto sB0 = tB.slice<64, 64>(0, n0);
+    auto accTile = op0.get_destination_cooperative_tensor<decltype(sA0), decltype(sB0), float>();
+    auto gTile   = op0.get_destination_cooperative_tensor<decltype(sA0), decltype(sB0), float>();
+
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < accTile.get_capacity(); ++i)
+        if (accTile.is_valid_element(i)) accTile[i] = 0.0f;
+
+    for (uint g = 0u; g < G; ++g) {
+        int k = int(g << 7);
+        auto sA_a = tA.slice<64, 64>(k, m0);
+        auto sB_a = tB.slice<64, 64>(k, n0);
+        op0.run(sA_a, sB_a, gTile);
+        auto sA_b = tA.slice<64, 64>(k + 64, m0);
+        auto sB_b = tB.slice<64, 64>(k + 64, n0);
+        op1.run(sA_b, sB_b, gTile);
+
+        device const half* sc_row = W_sc_T + ulong(g) * a.N + uint(n0);
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < accTile.get_capacity(); ++i) {
+            if (accTile.is_valid_element(i)) {
+                auto idx = accTile.get_multidimensional_index(i);
+                accTile[i] = fma(gTile[i], float(sc_row[idx[0]]), accTile[i]);
+            }
+        }
+    }
+
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < accTile.get_capacity(); ++i) {
+        if (accTile.is_valid_element(i)) {
+            auto idx = accTile.get_multidimensional_index(i);
+            const int cn = n0 + idx[0];
+            const int cm = m0 + idx[1];
+            if (cm < int(a.M) && cn < int(a.N)) C[ulong(cm) * a.N + cn] = bfloat(accTile[i]);
+        }
+    }
+}
+
+// =============================================================================
+// 9. FUSED Split-K LM_head Reduce + Argmax (ZERO buf_logits 12.9MB write/read!)
+//    Since softcap(x * out_mult) is strictly monotonic for out_mult > 0,
+//    argmax(softcap(x * out_mult)) == argmax(x) bit-exact!
+//    Grid: (M, 1, 1), TG: (256, 1, 1)
+// =============================================================================
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void mg_splitk_reduce_argmax(
+    device const float4* partial [[buffer(0)]], // [SK, M, N/4]
+    device uint* out_tok         [[buffer(1)]],
+    constant MgGemmArgs& a       [[buffer(2)]],
+    uint r   [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg  [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    if (r >= a.M) return;
+    const uint N4 = a.N >> 2;
+    const ulong stride4 = ulong(a.M) * N4;
+    const ulong row_off = ulong(r) * N4;
+
+    float best_v = -INFINITY;
+    uint  best_i = 0u;
+
+    for (uint i = tid; i < N4; i += 256u) {
+        float4 sum = float4(0.0f);
+        for (uint sp = 0u; sp < a.split_k; ++sp) {
+            sum += partial[ulong(sp) * stride4 + row_off + i];
+        }
+        const uint base = i << 2;
+        if (sum.x > best_v) { best_v = sum.x; best_i = base; }
+        if (sum.y > best_v) { best_v = sum.y; best_i = base + 1u; }
+        if (sum.z > best_v) { best_v = sum.z; best_i = base + 2u; }
+        if (sum.w > best_v) { best_v = sum.w; best_i = base + 3u; }
+    }
+
+    // Simdgroup reduction
+    for (ushort off = 16; off > 0; off >>= 1) {
+        float ov = simd_shuffle_down(best_v, off);
+        uint  oi = simd_shuffle_down(best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
+    }
+    threadgroup float sv[8];
+    threadgroup uint  si[8];
+    if (lane == 0u) { sv[sg] = best_v; si[sg] = best_i; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        float bv = sv[0]; uint bi = si[0];
+        for (uint s = 1u; s < 8u; ++s) {
+            if (sv[s] > bv || (sv[s] == bv && si[s] < bi)) { bv = sv[s]; bi = si[s]; }
+        }
+        out_tok[r] = bi;
+    }
+}
 #endif

@@ -139,3 +139,47 @@ void mg_attn_reduce(
     device uint2* dst = reinterpret_cast<device uint2*>(out + (ulong(r) * MG_HEADS + h) * MG_HEAD_DIM);
     dst[lane] = mg_pack_bf16x4(o_tot * inv_l);
 }
+
+// -----------------------------------------------------------------------------
+// 3. FUSED Split-K Attention Reduction + Sigmoid Gate -> bfloat attn_out[rows, 32, 128]
+//    Eliminates 52 separate mg_sigmoid_mul dispatches + 52 barriers per step!
+// -----------------------------------------------------------------------------
+[[kernel, max_total_threads_per_threadgroup(32)]]
+void mg_attn_reduce_gated(
+    device const float* part_o [[buffer(0)]],
+    device const float* part_m [[buffer(1)]],
+    device const float* part_l [[buffer(2)]],
+    device const bfloat* gate  [[buffer(3)]],
+    device bfloat* out         [[buffer(4)]],
+    constant MgAttnArgs& a     [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint h = tg.x;
+    const uint r = tg.y;
+    if (h >= MG_HEADS || r >= a.rows) return;
+
+    const ulong base_idx = (ulong(r) * MG_HEADS + h) * a.splits;
+    float m_max = -INFINITY;
+    for (uint sp = 0u; sp < a.splits; ++sp) {
+        m_max = max(m_max, part_m[base_idx + sp]);
+    }
+
+    float l_tot = 0.0f;
+    float4 o_tot = float4(0.0f);
+    for (uint sp = 0u; sp < a.splits; ++sp) {
+        const float pm = part_m[base_idx + sp];
+        if (pm == -INFINITY) continue;
+        const float w = precise::exp(pm - m_max);
+        l_tot += part_l[base_idx + sp] * w;
+        device const float* po = part_o + (base_idx + sp) * MG_HEAD_DIM + (lane << 2);
+        o_tot += float4(po[0], po[1], po[2], po[3]) * w;
+    }
+
+    const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+    const ulong off = (ulong(r) * MG_HEADS + h) * MG_HEAD_DIM;
+    const float4 g = mg_load_bf16x4(gate + off + (lane << 2));
+    const float4 sg = 1.0f / (1.0f + precise::exp(-g));
+    device uint2* dst = reinterpret_cast<device uint2*>(out + off);
+    dst[lane] = mg_pack_bf16x4((o_tot * inv_l) * sg);
+}

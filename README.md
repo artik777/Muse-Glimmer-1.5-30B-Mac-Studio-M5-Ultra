@@ -1,10 +1,10 @@
 # Muse-Glimmer-1.5-30B on Apple Mac Studio M5 Ultra (`glimmer_metal` · Pure Metal 4.0 NAX + `metal::int4b_format` + DFlash-2 · Blackfrost DERISKED)
 
-> **Wave 4 Preview Release (`v0.4.0` · Pure C++20/Obj-C++ + Raw Metal 4.0 NAX `MTLLanguageVersion4_0`, Apple Mac Studio M5 Ultra 80-core GPU / 256 GiB Unified Memory):**
-> - ⚡ **Zero MLX · Zero TensorFold · Zero PyTorch · Zero offline MetalToolchain** — standalone C++20/Obj-C++ engine + raw Metal 4.0 shaders compiled at runtime (`~0.3 s`) + 36-core native C++20 quantizer (`4.59 s` for full 30B)
-> - 🚀 **Cold Load in `0.46–0.90 s` (`16.66 GiB` target + `1.48 GiB` DFlash-2 drafter)** via parallel `pread()` into native wired `MTLBuffer` (**`847.2 GB/s`** real GEMV vs `749.4 GB/s` `mmap NoCopy`, `904.5 GB/s` silicon ceiling)
-> - 🎯 **Hardware `metal::int4b_format` Zero-SRAM Zero-Barrier NAX (`MGQ_I4_G128`, `4.125 bpw`, 5-point MSE clipping)** — hits **`806.5 GB/s` (`50.05 TFLOPS`, `0.085 ms`)** on `6656 × 19968` at `M=16` (`SK=8`) with `0.0` verified bit error
-> - 🔥 **Measured Live Speed (80-core M5 Ultra, Wave 4):** **`240.61 tok/s`** C17 code continuation (`accept = 9.11 tok/step`, Verify CB `33.13 ms` + Draft+Ctx CB `4.71 ms`) · **`84.76 tok/s`** full chat reasoning+code (`accept = 3.30`) · **`51.97 tok/s`** pure target `M=1` no-drafter (**`815 GB/s`** E2E!)
+> **Wave 5 Release (`v0.5.0` · Pure C++20/Obj-C++ + Raw Metal 4.0 NAX `MTLLanguageVersion4_0`, Apple Mac Studio M5 Ultra 80-core GPU / 256 GiB Unified Memory):**
+> - ⚡ **Zero MLX · Zero TensorFold · Zero PyTorch · Zero offline MetalToolchain** — standalone C++20/Obj-C++ engine + raw Metal 4.0 shaders compiled at runtime (`~0.3 s`) + 36-core native C++20 quantizer (`4.55 s` for full 30B)
+> - 🚀 **Cold Load in `0.45–0.96 s` (`16.59 GiB` target + `1.48 GiB` DFlash-2 drafter)** via parallel `pread()` into native wired `MTLBuffer` (**`847.2 GB/s`** real GEMV vs `749.4 GB/s` `mmap NoCopy`, `904.5 GB/s` silicon ceiling)
+> - 🎯 **Zero-SRAM Zero-Barrier Hardware `metal::int4b_format` (`MGQ_I4_G128`, `806.5 GB/s`) + Hardware `int8_t` (`MGQ_I8_G128`, `791.1 GB/s`, `0.000000` bit error)** on `K/V/LM_head` + Fused `mg_attn_reduce_gated` + Fused `mg_splitk_reduce_argmax` (**`32/32` 100% lossless greedy parity** `draft == plain`)
+> - 🔥 **Measured Live Speed (80-core M5 Ultra, Wave 5):** 🏆 **`316.73 tok/s`** C17 code continuation (`accept = 10.20 tok/step`, Verify CB `27.70 ms` + Draft+Ctx CB `4.50 ms` — **surpassing TensorFold `308` & oMLX `298` on linear DFlash-2 before tree verify!**) · **`155.83 tok/s`** full chat reasoning+code (`accept = 5.16`) · **`53.99 tok/s`** pure target `M=1` no-drafter (**`~845 GB/s`** E2E!)
 > - 🛡️ **Built exclusively on [`Blackfrost-Research/Muse-Glimmer-1.5-30B-DERISKED`](https://huggingface.co/Blackfrost-Research/Muse-Glimmer-1.5-30B-DERISKED)** (Curvature-Weighted DWM, only `70/1436` tensors modified, `KL = 0.0106`, `DFLASH-2 READY`, HumanEval `99.39%`, SecEval `88.67%`, Cyber-10 `10/10`)
 
 This is a **complete, self-contained, reproducible source repository** for running **abliterated `Muse-Glimmer-1.5-30B`** + official 5-layer **DFlash-2** speculative drafter natively on **Apple Mac Studio M5 Ultra** using raw **Metal 4.0 NAX Tensor Units** (`metal::tensor` + `metal::int4b_format`).
@@ -23,9 +23,10 @@ All numbers below were measured directly on this Mac Studio M5 Ultra (macOS `27.
 | **Wave 1 — `MGQ4 v1` (no drafter, `M=1` GEMV)** | `Q4_G64` + `Q8_G64` | `51.97 tok/s` *(`815 GB/s`)* | — | `19.2 ms` | — | `1.00` |
 | **Wave 2 — `MGQ4 v1` + DFlash-2 (naive NAX)** | `Q4_G64` SRAM-dequant | `116.72 tok/s` | — | `~55 ms` | `~9 ms` | `7.50` |
 | **Wave 3 — `MGQ4 v1` + `SK=8` + Fused SwiGLU + Merged CB** | `Q4_G64` `uint4` SRAM | `186.13 tok/s` | `72.48 tok/s` | `35.59 ms` | `7.21 ms` | `7.97` / `3.15` |
-| **Wave 4 — `MGQ4 v2` (`HW int4b_format G128 NAX`)** | **`I4_G128` + `Q8_G64`** | 🏆 **`240.61 tok/s`** | 🏆 **`84.76 tok/s`** | **`33.13 ms`** | **`4.71 ms`** | **`9.11` / `3.30`** |
+| **Wave 4 — `MGQ4 v2` (`HW int4b_format G128 NAX`)** | `I4_G128` + `Q8_G64` | `240.61 tok/s` | `84.76 tok/s` | `33.13 ms` | `4.71 ms` | `9.11` / `3.30` |
+| **Wave 5 — `HW I4+I8 NAX` + Fused AttnGate/Argmax + Tuned SK** | **`I4_G128` + `I8_G128`** | 🏆 **`316.73 tok/s`** | 🏆 **`155.83 tok/s`** | **`27.70 ms`** | **`4.50 ms`** | **`10.20` / `5.16`** |
 
-> **Active Optimization Headroom (Wave 5–6 in progress):** Raw `12.89 GiB` `I4_G128` weight traffic at our measured `806.5 GB/s` NAX rate is **`16.0 ms`** — leaving `~17 ms` inside the Verify CB (currently `Q8_G64` SRAM-dequant `lm_head/k/v`, `SK=8` partial writeback traffic, and unfused `sigmoid_mul`) plus linear-only drafting instead of a 15-node DFlash-2 tree. See [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md) for the full wave log and roadmap toward **`350–450+ tok/s`**.
+> **Active Optimization Headroom (Wave 6–7 in progress):** Next up: **15-node DFlash-2 Branching Tree Verify + Hybrid Prompt-Copy / N-gram Drafter** (targeting **`450–600+ tok/s`** on code/edits and **`200–280+ tok/s`** on reasoning+chat), plus **INT8 KV Cache**, **Metal 4 NAX Prefill**, and a multi-slot **OpenAI HTTP/SSE Server (`C=4 / C=8`)**. See [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md).
 
 ---
 
@@ -35,9 +36,9 @@ All numbers below were measured directly on this Mac Studio M5 Ultra (macOS `27.
 |---|---|
 | **Hardware** | Apple Mac Studio M5 Ultra (`36` CPU cores, **80-core GPU with NAX**, `256 GiB` Unified Memory / `240 GiB` Metal working set, `904.5 GB/s` measured sustained DRAM read) |
 | **OS / Metal** | macOS `27.3.1`, Xcode `27.3`, runtime-compiled `MTLLanguageVersion4_0` (no offline MetalToolchain required) |
-| **Target Weights** | [`Blackfrost-Research/Muse-Glimmer-1.5-30B-DERISKED`](https://huggingface.co/Blackfrost-Research/Muse-Glimmer-1.5-30B-DERISKED) (`BF16`, quantized to `16.66 GiB` `MGQ4v2`) |
+| **Target Weights** | [`Blackfrost-Research/Muse-Glimmer-1.5-30B-DERISKED`](https://huggingface.co/Blackfrost-Research/Muse-Glimmer-1.5-30B-DERISKED) (`BF16`, quantized to `16.59 GiB` `MGQ4v2`) |
 | **Drafter Weights** | [`meta-models/Muse-Glimmer-1.5-30B-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant) (`BF16`, quantized to `1.48 GiB` `MGQ4v2`, `block_size=16`, `taps=[1,13,25,37,49]`) |
-| **Quantization Layout (`MGQ4v2`)** | `MGQ_I4_G128` (5-point MSE-clipped signed `metal::int4b_format`, `4.125 bpw`) on `q/gate/o/mlp` + `lm_head_draft` + all assistant linears/convs; `MGQ_Q8_G64` (`8.50 bpw`) on target `k_proj`/`v_proj`/`lm_head`; `BF16` on `embed_tokens` & norms |
+| **Quantization Layout (`MGQ4v2`)** | `MGQ_I4_G128` (5-point MSE-clipped signed `metal::int4b_format`, `4.125 bpw`) on `q/gate/o/mlp` + `lm_head_draft` + assistant linears/convs; `MGQ_I8_G128` (zero-barrier HW `int8_t`, `8.125 bpw`) on target `k_proj`/`v_proj`/`lm_head` + `df_sel_proj`; `BF16` on `embed_tokens` & norms |
 | **KV Cache (Current)** | `BF16` (`39` sliding `W=2048` + `13` full NoPE, `182.0 MiB` at `8192` ctx; `INT8` full-attention KV planned in Wave 7) |
 
 ---
@@ -65,8 +66,8 @@ hf download meta-models/Muse-Glimmer-1.5-30B-assistant       --local-dir ~/model
 ### 3. Quantize to `MGQ4v2` (`~5 s` Total on M5 Ultra)
 
 ```bash
-./build/quantize_mgq ~/models/Muse-Glimmer-1.5-30B-DERISKED  ~/models/Muse-Glimmer-1.5-30B-DERISKED-MGQ4v2.bin  target
-./build/quantize_mgq ~/models/Muse-Glimmer-1.5-30B-assistant ~/models/Muse-Glimmer-1.5-30B-assistant-MGQ4v2.bin assistant
+./build/quantize_mgq target    ~/models/Muse-Glimmer-1.5-30B-DERISKED  ~/models/Muse-Glimmer-1.5-30B-DERISKED-MGQ4v2.bin
+./build/quantize_mgq assistant ~/models/Muse-Glimmer-1.5-30B-assistant ~/models/Muse-Glimmer-1.5-30B-assistant-MGQ4v2.bin
 ```
 
 ### 4. Run Inference
