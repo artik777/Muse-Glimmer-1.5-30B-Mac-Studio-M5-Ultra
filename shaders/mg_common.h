@@ -83,6 +83,8 @@ struct MgAttnArgs {
     uint is_tree;        // 0 = causal linear, 1 = tree ancestor mask over rows 0..31
     uint tree_depth[32];
     uint tree_mask[32];  // bit t set iff tree node t is an ancestor of tree node r (including r)
+    uint sc_row_off;     // batched I8_G128 scale row offset (0 for single slot)
+    uint sc_row_stride;  // batched I8_G128 scale row stride (0 -> a.rows)
 };
 
 struct MgTreeOut {

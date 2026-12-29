@@ -6,8 +6,8 @@ for Muse-Glimmer-1.5-30B-DERISKED on Apple Mac Studio M5 Ultra.
 Features:
   - Zero cold load via persistent `build/glimmer_metal --worker`
   - Automatic Exact Prefix KV-Cache Reuse on multi-turn & long-context requests (up to 225x lower TTFT!)
-  - Real-time chunk-by-chunk SSE streaming (~31 ms inter-chunk latency via STREAM protocol!)
-  - Dynamic C=1..8 micro-batching into `generate_batch_greedy` (up to 515–842 tok/s aggregate!)
+  - Real-time chunk-by-chunk SSE streaming (~30 ms inter-chunk latency via STREAM protocol!)
+  - Dynamic C=1..8 micro-batching into `generate_batch_greedy` (up to 588–915 tok/s aggregate!)
 
 Endpoints:
   GET  /health

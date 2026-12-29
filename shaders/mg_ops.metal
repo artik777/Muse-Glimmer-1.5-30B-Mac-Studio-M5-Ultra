@@ -150,6 +150,134 @@ void mg_post_norm_add_pre_norm(
     }
 }
 
+// 2b. Gemma RMSNorm + Zero-Barrier Simdgroup-Local I8_G128 Quantization (for W4A8/W8A8 NAX!)
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void mg_rms_norm_gemma_i8(
+    device const bfloat* x [[buffer(0)]],
+    device const bfloat* w [[buffer(1)]],
+    device char4* y_i8     [[buffer(2)]],
+    device float* y_sc     [[buffer(3)]], // [D/128, rows]
+    constant MgNormArgs& a [[buffer(4)]],
+    uint r [[threadgroup_position_in_grid]],
+    uint t [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float part[8];
+    if (r >= a.rows) return;
+    const uint D4 = a.D >> 2;
+    device const bfloat* xr = x + ulong(r) * a.D;
+    device char4* yr = y_i8 + ulong(r) * D4;
+
+    float4 xv[7];
+    float ss = 0.0f;
+    uint cnt = 0u;
+    for (uint d4 = t; d4 < D4; d4 += 256u) {
+        const float4 v = mg_load_bf16x4(xr + (d4 << 2));
+        xv[cnt++] = v;
+        ss += dot(v, v);
+    }
+    ss = simd_sum(ss);
+    if (lane == 0u) part[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float tot = (part[0] + part[1] + part[2] + part[3]) + (part[4] + part[5] + part[6] + part[7]);
+    const float rstd = rsqrt(tot / float(a.D) + a.eps);
+
+    uint idx = 0u;
+    for (uint d4 = t; d4 < D4; d4 += 256u) {
+        const float4 wv = mg_load_bf16x4(w + (d4 << 2));
+        const float4 sc = a.pre_is_gemma ? (1.0f + wv) : wv;
+        const float4 yv = xv[idx++] * rstd * sc;
+        const float am = simd_max(max(max(fabs(yv.x), fabs(yv.y)), max(fabs(yv.z), fabs(yv.w))));
+        const float gsc = (am > 1e-8f) ? (am / 127.0f) : 1.0f;
+        const float inv = (am > 1e-8f) ? (127.0f / am) : 0.0f;
+        yr[d4] = char4(
+            int8_t(rint(clamp(yv.x * inv, -127.0f, 127.0f))),
+            int8_t(rint(clamp(yv.y * inv, -127.0f, 127.0f))),
+            int8_t(rint(clamp(yv.z * inv, -127.0f, 127.0f))),
+            int8_t(rint(clamp(yv.w * inv, -127.0f, 127.0f))));
+        if (lane == 0u) y_sc[ulong(d4 >> 5) * a.rows + r] = gsc;
+    }
+}
+
+// 3b. Fused sandwich post-norm + residual add + next pre-norm + Zero-Barrier I8_G128 Quantization!
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void mg_post_norm_add_pre_norm_i8(
+    device bfloat* res         [[buffer(0)]],
+    device const bfloat* upd   [[buffer(1)]],
+    device const bfloat* w_post [[buffer(2)]],
+    device const bfloat* w_pre [[buffer(3)]],
+    device char4* x_i8         [[buffer(4)]],
+    device float* x_sc         [[buffer(5)]], // [D/128, rows]
+    constant MgNormArgs& a     [[buffer(6)]],
+    uint r [[threadgroup_position_in_grid]],
+    uint t [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float part_u[8];
+    threadgroup float part_h[8];
+    if (r >= a.rows) return;
+    const uint D4 = a.D >> 2;
+    device uint2* rr = reinterpret_cast<device uint2*>(res + ulong(r) * a.D);
+    device const bfloat* ur = upd + ulong(r) * a.D;
+    device char4* xo = x_i8 + ulong(r) * D4;
+
+    float4 uv[7];
+    float ss_u = 0.0f;
+    uint cnt = 0u;
+    for (uint d4 = t; d4 < D4; d4 += 256u) {
+        const float4 u = mg_load_bf16x4(ur + (d4 << 2));
+        uv[cnt++] = u;
+        ss_u += dot(u, u);
+    }
+    ss_u = simd_sum(ss_u);
+    if (lane == 0u) part_u[sg] = ss_u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float tot_u = (part_u[0] + part_u[1] + part_u[2] + part_u[3]) + (part_u[4] + part_u[5] + part_u[6] + part_u[7]);
+    const float rstd_u = rsqrt(tot_u / float(a.D) + a.post_eps);
+
+    float4 hv[7];
+    float ss_h = 0.0f;
+    uint idx = 0u;
+    for (uint d4 = t; d4 < D4; d4 += 256u) {
+        const float4 u = uv[idx];
+        const float4 wv = mg_load_bf16x4(w_post + (d4 << 2));
+        const float4 normed = float4(
+            float(bfloat(u.x * rstd_u * (1.0f + wv.x))),
+            float(bfloat(u.y * rstd_u * (1.0f + wv.y))),
+            float(bfloat(u.z * rstd_u * (1.0f + wv.z))),
+            float(bfloat(u.w * rstd_u * (1.0f + wv.w))));
+        const float4 rv = float4(float2(as_type<bfloat2>(rr[d4].x)), float2(as_type<bfloat2>(rr[d4].y)));
+        const uint2 h_packed = mg_pack_bf16x4(rv + normed);
+        rr[d4] = h_packed;
+        const float4 h_bf = float4(float2(as_type<bfloat2>(h_packed.x)), float2(as_type<bfloat2>(h_packed.y)));
+        hv[idx++] = h_bf;
+        ss_h += dot(h_bf, h_bf);
+    }
+    ss_h = simd_sum(ss_h);
+    if (lane == 0u) part_h[sg] = ss_h;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float tot_h = (part_h[0] + part_h[1] + part_h[2] + part_h[3]) + (part_h[4] + part_h[5] + part_h[6] + part_h[7]);
+    const float rstd_h = rsqrt(tot_h / float(a.D) + a.eps);
+
+    idx = 0u;
+    for (uint d4 = t; d4 < D4; d4 += 256u) {
+        const float4 wv = mg_load_bf16x4(w_pre + (d4 << 2));
+        const float4 sc = a.pre_is_gemma ? (1.0f + wv) : wv;
+        const float4 yv = hv[idx++] * rstd_h * sc;
+        const float am = simd_max(max(max(fabs(yv.x), fabs(yv.y)), max(fabs(yv.z), fabs(yv.w))));
+        const float gsc = (am > 1e-8f) ? (am / 127.0f) : 1.0f;
+        const float inv = (am > 1e-8f) ? (127.0f / am) : 0.0f;
+        xo[d4] = char4(
+            int8_t(rint(clamp(yv.x * inv, -127.0f, 127.0f))),
+            int8_t(rint(clamp(yv.y * inv, -127.0f, 127.0f))),
+            int8_t(rint(clamp(yv.z * inv, -127.0f, 127.0f))),
+            int8_t(rint(clamp(yv.w * inv, -127.0f, 127.0f))));
+        if (lane == 0u) x_sc[ulong(d4 >> 5) * a.rows + r] = gsc;
+    }
+}
+
 // 4. Fused Q/K RMSNorm + qk_scale (3.87 on Q) + RoPE (half-split) + KV cache write
 //    Grid: (MG_HEADS + MG_KV_HEADS = 34, rows, 1), TG: (64, 1, 1)
 [[kernel, max_total_threads_per_threadgroup(64)]]

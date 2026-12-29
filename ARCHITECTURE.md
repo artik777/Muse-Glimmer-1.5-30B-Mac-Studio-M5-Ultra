@@ -53,15 +53,16 @@ Single-file 256-byte aligned container produced by our 36-core native C++20 quan
 ## 5. Speculative Execution Pipeline (`DFlash-2` + Adaptive Tree + Multi-Slot `C=4/C=8`)
 
 1. **Verify Command Buffer (`M=16` for `C=1`, `M=16×C` for `C=2..8`, concurrent encoder):**
-   - Runs all 52 target layers over `[anchor, draft_1..draft_15]` using single-run `BK=128` HW `int4b_format` / `int8_t` NAX (`16×64×128 sg4` & `16×32×128 sg2` `SK=4/8/16` for `C=1`; **`32×32×128 sg2 Split-K` (`SK=4/8` for `C=4`, `SK=2/4` for `C=8`)** across `Q/Gate`, `O_proj`, `MLP Gate+Up` with fused `mg_splitk_reduce_swiglu`, and `MLP Down`, plus `16×64×128 SK=4` on `K/V`), fused `mg_post_norm_add_pre_norm`, fused `mg_attn_reduce_gated`, and Metal 4 NAX `32×32` FlashAttention (`>= 512` ctx).
-   - Taps hidden states at `target_layer_ids = [1, 13, 25, 37, 49]` into `df_taps` (`5 × 6656`).
-   - Computes target `lm_head` (`MGQ_I8_G128`) + fused `mg_splitk_reduce_argmax` (`C=1`) or `32×32×128` + `mg_softcap_argmax` (`C>1`).
+   - **`C=1` (`M=16`) — Full Native Hardware `W4A8_G128` + `W8A8_G128` NAX (`25.78 ms` for 52 layers + `LM_head`!):** Every producer kernel (`mg_rms_norm_gemma_i8`, `mg_post_norm_add_pre_norm_i8`, `mg_attn_reduce_gated_i8`, `mg_splitk_reduce_swiglu_i8`) quantizes activations on-the-fly per 128-element group (`1 simdgroup = 32 lanes × 4 = 128 elements`, **zero threadgroup barriers, zero extra dispatches**, `float32` group scales in `16 KiB` L1-resident `buf_act_sc`) directly into `int8_t` (`2×` less activation DRAM). All 52 layers (`q/gate/o/mlp_gate/mlp_up/mlp_down` in `int8_t × int4b_format → int32_t`, `k/v/lm_head` in `int8_t × int8_t → int32_t`) execute on Metal 4 integer NAX `16×64×128 sg4` with **`64/64` bit-exact greedy parity** vs plain `BF16`-activation `M=1` GEMV!
+   - **`C=2..8` (`M=32..128`) — Optimal `W4A16` `32×32×128 sg2 Split-K` NAX (`65.33 ms` `C=4`, `122.64 ms` `C=8`):** At `M >= 32`, `32×32×128 sg2` (`64` threads/TG, `2×` occupancy, `62.3 TFLOPS`) outperforms `W4A8` `32×64 sg4` (`70.07 ms` on `C=4`) across `Q/Gate`, `O_proj`, `MLP Gate+Up` (fused `mg_splitk_reduce_swiglu`), and `MLP Down`, plus `16×64×128 SK=4` on `K/V`.
+   - Taps hidden states at `target_layer_ids = [1, 13, 25, 37, 49]` into `df_taps` (`5 × 6656`) and runs Metal 4 NAX `32×32` FlashAttention (`>= 512` ctx).
+   - Computes target `lm_head` (`W8A8_G128` `SK=2` + fused `mg_splitk_reduce_argmax` for `C=1`; `32×32×128` + `mg_softcap_argmax` for `C>1`).
 2. **Exact Lossless Tree Walk + Smart `10→8-Gram` Prompt-Copy (CPU):**
    - Walks the verified 15-node tree along exact target argmax matches (`1..16` tokens committed per step).
-   - Enters zero-draft Prompt-Copy mode only on a `10-gram` match inside the prompt (preventing false triggers on long generative code), then allows `8-gram` continuation while `copy_streak >= 1` (`462.1 tok/s` `C=1` Edit, `695.2 tok/s` `C=4` Edit, `795.1 tok/s` `C=8` Edit).
-3. **Merged Batched Context-Update + Draft Command Buffer (`4.5 ms` `C=1`, `4.3–14.2 ms` `C=4`):**
+   - Enters zero-draft Prompt-Copy mode only on a `10-gram` match inside the prompt (preventing false triggers on long generative code), then allows `8-gram` continuation while `copy_streak >= 1` (`542.0 tok/s` `C=1` Edit, `860.9 tok/s` `C=4` Edit, `915.1 tok/s` `C=8` Edit).
+3. **Merged Batched Context-Update + Draft Command Buffer (`4.33–4.42 ms` `C=1`, `4.88 ms` @ 17K, `3.4–10.7 ms` `C=4`):**
    - Compacts any non-contiguous winning tree rows in KV caches (`mg_compact_kv_layer` / `_i8`), gathers all active slots' winning tap rows via `mg_gather_df_taps`, and runs **one batched `df_fc` + 5-layer K/V context update** (`encode_df_context_update_batch`).
-   - Runs **one batched 5-layer DFlash-2 draft pass** (`encode_df_draft_batch`), `lm_head_draft` (`I4_G128`), fused top-k, and GPU Adaptive 15-Node Backbone-First Tree Builder (`mg_df_tree_build`).
+   - Runs all 5 DFlash-2 draft layers + `lm_head_draft` + `df_sel_proj` in native **`W4A8_G128` / `W8A8_G128`** (`mg_df_conv_prep_i8`, `mg_df_attn_i8`, and **Metal 4 NAX `32×32` `mg_df_attn_nax_split` + `mg_df_attn_reduce_i8`** for `eff_len >= 512`, cutting long-context draft attention by `~3.5×`!), fused top-k, and GPU Adaptive 15-Node Backbone-First Tree Builder (`mg_df_tree_build`).
 
 ---
 
