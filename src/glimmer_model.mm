@@ -413,8 +413,8 @@ struct GlimmerEngine::Impl {
             [enc setBytes:&aa length:sizeof(aa) atIndex:6];
             [enc setBuffer:(df_out_tree ? df_out_tree : buf_ids) offset:0 atIndex:7];
         }
-        [enc dispatchThreadgroups:MTLSizeMake(MG_KV_HEADS, use_nax ? (((aa.rows + 15u) / 16u) * 8u) : aa.rows, aa.splits)
-            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(MG_KV_HEADS, use_nax ? ((aa.rows + 3u) >> 2) : aa.rows, aa.splits)
+            threadsPerThreadgroup:MTLSizeMake(128u, 1, 1)];
     }
 
     void encode_attn_prefill(id<MTLComputeCommandEncoder> enc, const LayerKV& lk, const MgAttnArgs& aa)

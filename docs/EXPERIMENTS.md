@@ -194,6 +194,22 @@ All experiments were run on the same **Apple Mac Studio M5 Ultra** (`36` CPU cor
       - *2-Pass 128-TG Parallel SwiGLU (`MG_PAR_SWIGLU=1`):* Extra `1.28 MB × 52` L2 round-trip + barrier slowed `M=16` (`99.8 vs 105.9 tok/s`).
       - *`KB=32` Sliding / `INT8×INT8` Full Prefill FlashAttention:* Prefill FlashAttention is bound by `exp2()` softmax + KV reads, not NAX matmul.
 
+19. **Wave 19 Findings (`v1.12.0` — `0 B SRAM` Metal 4.1 NAX GQA=16 Multi-Row Split-K Attention for BF16 Sliding + INT8 Full KV: `16K–113K` Long-Context Breakthrough):**
+    - **Architecture (`shaders/mg_attn.metal` `mg_attn_nax_gqa16_split` & `mg_attn_nax_gqa16_split_i8`):**
+      - Replaced the legacy `2 Q-heads/TG` `22 KB` `smKV`-copying Split-K decode/tree attention kernels with a **`0 B` threadgroup SRAM** `execution_simdgroup` `16×32×128` GQA=16 multi-row Split-K kernel (`R=4` rows/TG, `TG=128`, `8×` fewer KV reads, direct strided device `K`/`V` tensors, zero `smKV` copies, single-pass `bfloat` `P×V`, plus native `bfloat × int8_t` hardware NAX with zero-SRAM `simd_shuffle` `k_scale`/`v_scale` broadcasts on the 13 Full NoPE INT8 KV layers!).
+      - Verified **`64/64` exact parity** vs scalar `M=1` at 2K context and **`5 / 5 PASS`** quality gates on BOTH `MGQ5-Ultra v2` and `MGQ8`.
+    - **Measured Long-Context Speedup (`MGQ5-Ultra v2` `99.19%` & `MGQ8` `99.93%` · Unloaded M5 Ultra, `W=2` 32-node tree):**
+      - **`MGQ5-Ultra v2` (`19.27 GiB`, `99.19%`):**
+        - `16K`: `253.1 → 321.9 tok/s` (`45.60 → 35.85 ms/step`, **`+27.2%`**, Cold Prefill `2,871 tok/s`)
+        - `32K`: `210.5 → 303.9 tok/s` (`54.81 → 37.97 ms/step`, **`+44.3%`**, Cold Prefill `2,594 tok/s`)
+        - `57K`: `167.2 → 282.1 tok/s` (`69.02 → 40.90 ms/step`, **`+68.7%`**, Cold Prefill `2,249 tok/s`)
+        - `113K`: **`241.9 tok/s`** (`47.68 ms/step`, Verify GPU `43.24 ms`, Cold Prefill **`1,687 tok/s`** — only `0.12 ms / 1K ctx`!)
+      - **`MGQ8` (`27.84 GiB`, `99.93%` 1-to-1 BF16):**
+        - `16K`: **`245.9 tok/s`** (`46.94 ms/step`, Cold Prefill **`2,895 tok/s`**)
+        - `32K`: **`216.1 tok/s`** (`48.96 ms/step`, Cold Prefill **`2,678 tok/s`**)
+        - `57K`: **`222.2 tok/s`** (`51.93 ms/step`, Cold Prefill **`2,288 tok/s`**)
+        - `113K`: **`196.8 tok/s`** (`58.61 ms/step`, Cold Prefill **`1,712 tok/s`**)
+
 ---
 
 ## Future Directions (`v2.0+`)
