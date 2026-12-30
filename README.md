@@ -40,7 +40,8 @@ Measured on **32 held-out multi-domain prompts** across 10 unseen domains (C++ c
 
 | Quant Profile | Size | FP64 KL ↓ | **QuantMark Fidelity ↑** | Top-1 | Warm 2K Prefill | `C=1` Prose (`W32`) | `C=1` Code (`W32`) | `C=16 / C=32` Code | `C=64` Plain Prose | Best For |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| 🏆 **`MGQ8` (W8A8 RHT-512)** | **`27.84 GiB`** | **`0.00070`** | 🏆 **`99.93%`** | **`32/32`** | 🏆 **`3,926 tok/s`** | `80.9–85.2 tok/s` | `272.6 tok/s` | 🏆 **`1,666 / 1,676+ tok/s`** | `1,258 tok/s` | **1-to-1 BF16 + #1 Prefill (`3,926` / `2,303` @ 112K) & Swarm!** |
+| 🏆 **`MGQ8` (W8A8 RHT-512)** | **`27.84 GiB`** | **`0.00052–0.00070`** | 🏆 **`99.93–99.95%`** | **`32/32`** | 🏆 **`3,926 tok/s`** | `80.9–85.2 tok/s` | `272.6 tok/s` | 🏆 **`1,666 / 1,676+ tok/s`** | `1,258 tok/s` | **1-to-1 BF16 + #1 Prefill (`3,926` / `2,303` @ 112K) & Swarm!** |
+| 🏆 **`MGQ6-Ultra` (174-Block Pareto `W8/W4` · All-52 W8 Attn + Top-34 W8 Down)** | **`23.63 GiB`** | **`0.00331`** | 🏆 **`99.67%`** | **`32/32`** | **`3,800 tok/s`** | **`87.9 tok/s`** | **`205.5–310+ tok/s`** | **`3,344 tok/s`** *(16K PF)* | **`1,428 tok/s`** | **Near-Lossless Compact (`-15.1%` vs `MGQ8`, `2.7×` lower KL than `MGQ5v2`!)** |
 | 🏆 **`MGQ5-Ultra v2` (`W4/W8` GPTQ v3 + Top-102 W8)** | **`19.27 GiB`** | **`0.00812`** | 🏆 **`99.19%`** | **`32/32`** | **`3,719 tok/s`** | `91.8–112.0 tok/s` | 🏆 **`373.4 tok/s`** | **`1,545 / 1,603+ tok/s`** | 🏆 **`1,502 tok/s`** | **#1 Daily Driver: `>99%` + Fastest Interactive Code!** |
 | 🏆 **`MGQ4v4-GPTQ` v2-E2E (4.000 bpw)** | **`16.20 GiB`** | **`0.01822`** | 🏆 **`98.19%`** | **`31/32`** | **`3,625 tok/s`** | 🏆 **`109.0 tok/s`** | `296.2–430.5 tok/s` | `1,141 / 1,205 tok/s` | 🏆 **`1,592 tok/s`** | **Smallest Footprint + Fastest `C=1`/`C=64` Prose!** |
 | `MGQ5-Ultra` v1 (`v1.10.0`) | `19.27 GiB` | `0.01115` | `98.89%` | `32/32` | `3,060 tok/s` *(cold)* | — | — | — | — | Superseded by `MGQ5-Ultra v2` (`-27%` KL!) |
@@ -113,22 +114,26 @@ make -j
 
 ### 2. Download Pre-Built Quants from Hugging Face (Recommended — Zero Quantization Needed!)
 
-Pre-built, SHA-256 verified **`MGQ4v4-GPTQ` v2-E2E** (`16.20 GiB`, `98.19%`), **`MGQ5-Ultra`** (`19.27 GiB`, `98.89%`, `32/32` Top-1), **`MGQ8`** (`27.84 GiB`, `99.93%` 1-to-1 BF16), and **`DFlash-2`** drafter (`1.44 GiB`) + tokenizer are hosted at **[`artik777/Muse-Glimmer-1.5-30B-DERISKED-MGQ-M5-Ultra`](https://huggingface.co/artik777/Muse-Glimmer-1.5-30B-DERISKED-MGQ-M5-Ultra)**:
+Pre-built, SHA-256 verified **4-tier Pareto lineup** — **`MGQ8`** (`27.84 GiB`, `99.95%` 1-to-1 BF16), **`MGQ6-Ultra`** (`23.63 GiB`, `99.67%`, `32/32` Top-1), **`MGQ5-Ultra v2`** (`19.27 GiB`, `99.19%`, `32/32` Top-1), and **`MGQ4v4-GPTQ` v2-E2E** (`16.20 GiB`, `98.19%`) — plus the **`DFlash-2`** drafter (`1.44 GiB`) + tokenizer are hosted at **[`artik777/Muse-Glimmer-1.5-30B-DERISKED-MGQ-M5-Ultra`](https://huggingface.co/artik777/Muse-Glimmer-1.5-30B-DERISKED-MGQ-M5-Ultra)**:
 
 ```bash
-# Fast path A: Download MGQ5-Ultra (19.27 GiB, 98.89% Fidelity, 32/32 Top-1) + DFlash-2 drafter + tokenizer
-hf download artik777/Muse-Glimmer-1.5-30B-DERISKED-MGQ-M5-Ultra \
-  --include "*MGQ5-Ultra.bin" "*assistant-MGQ4v4.bin" "*.json" "*.jinja" "SHA256SUMS" --local-dir ~/models/Muse-Glimmer-MGQ
-
-# Fast path B: Download MGQ4v4-GPTQ v2-E2E (16.20 GiB, 98.19% Fidelity, fastest 4-bit) + DFlash-2 drafter + tokenizer
-hf download artik777/Muse-Glimmer-1.5-30B-DERISKED-MGQ-M5-Ultra \
-  --include "*MGQ4v4*" "*.json" "*.jinja" "SHA256SUMS" --local-dir ~/models/Muse-Glimmer-MGQ
-
-# Fast path B: Download 1-to-1 BF16 MGQ8 (27.84 GiB, 99.93% Fidelity) + DFlash-2 drafter + tokenizer
+# Tier 1: Download 1-to-1 BF16 MGQ8 (27.84 GiB, 99.95% Fidelity — #1 Prefill & Swarm)
 hf download artik777/Muse-Glimmer-1.5-30B-DERISKED-MGQ-M5-Ultra \
   --include "*MGQ8.bin" "*assistant-MGQ4v4.bin" "*.json" "*.jinja" "SHA256SUMS" --local-dir ~/models/Muse-Glimmer-MGQ
 
-# Or download both profiles at once:
+# Tier 2: Download MGQ6-Ultra (23.63 GiB, 99.67% Fidelity, 32/32 Top-1 — Near-Lossless Compact)
+hf download artik777/Muse-Glimmer-1.5-30B-DERISKED-MGQ-M5-Ultra \
+  --include "*MGQ6-Ultra.bin" "*assistant-MGQ4v4.bin" "*.json" "*.jinja" "SHA256SUMS" --local-dir ~/models/Muse-Glimmer-MGQ
+
+# Tier 3: Download MGQ5-Ultra v2 (19.27 GiB, 99.19% Fidelity, 32/32 Top-1 — Fastest Interactive C=1 Code)
+hf download artik777/Muse-Glimmer-1.5-30B-DERISKED-MGQ-M5-Ultra \
+  --include "*MGQ5-Ultra.bin" "*assistant-MGQ4v4.bin" "*.json" "*.jinja" "SHA256SUMS" --local-dir ~/models/Muse-Glimmer-MGQ
+
+# Tier 4: Download MGQ4v4-GPTQ v2-E2E (16.20 GiB, 98.19% Fidelity — Smallest Footprint & Fastest Pure Prose)
+hf download artik777/Muse-Glimmer-1.5-30B-DERISKED-MGQ-M5-Ultra \
+  --include "*MGQ4v4*" "*.json" "*.jinja" "SHA256SUMS" --local-dir ~/models/Muse-Glimmer-MGQ
+
+# Or download all 4 tiers at once:
 hf download artik777/Muse-Glimmer-1.5-30B-DERISKED-MGQ-M5-Ultra --local-dir ~/models/Muse-Glimmer-MGQ
 ```
 
