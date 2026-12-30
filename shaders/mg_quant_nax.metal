@@ -3639,11 +3639,12 @@ void mg_w8a8_g128_lm_head(
 // =============================================================================
 
 #if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 400)
-template <int BM, int BN, int SG>
+template <int BM, int BN, int SG, typename OutT = float>
 inline void mg_run_w4a8_h512_nax_sk(
     device int8_t* A, device const float* Asc,
     device uchar* W_q4, device const float* W_sc,
-    device float* partial, constant MgGemmArgs& a, uint3 tg)
+    device OutT* partial, constant MgGemmArgs& a, uint3 tg,
+    uint tid, threadgroup float* s_sr, threadgroup float* s_ar)
 {
     using namespace mpp::tensor_ops;
     const int n0 = int(tg.x) * BN, m0 = int(tg.y) * BM, sp = int(tg.z);
@@ -3657,30 +3658,34 @@ inline void mg_run_w4a8_h512_nax_sk(
     const array<int32_t, 2> strides = {1, int32_t(a.K)};
     auto tA = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(A + k0, dextents<int32_t, 2>(k_len, int32_t(a.M)), strides);
     auto tB = tensor<device int4b_format, dextents<int32_t, 2>, tensor_inline>(W_q4 + (k0 >> 1), dextents<int32_t, 2>(k_len, int32_t(a.N)), strides);
-    constexpr auto desc = matmul2d_descriptor(BM, BN, dynamic_extent, false, true, false, matmul2d_descriptor::mode::multiply);
+    constexpr auto desc = matmul2d_descriptor(BM, BN, dynamic_extent, false, true, true, matmul2d_descriptor::mode::multiply);
     matmul2d<desc, execution_simdgroups<SG>> op;
     auto sA = tA.template slice<dynamic_extent, BM>(0, m0);
     auto sB = tB.template slice<dynamic_extent, BN>(0, n0);
     auto cTile = op.template get_destination_cooperative_tensor<decltype(sA), decltype(sB), int32_t>();
     op.run(sA, sB, cTile);
-    auto fTile = op.template get_destination_cooperative_tensor<decltype(sA), decltype(sB), float>();
+    if (tid < uint(BN)) s_sr[tid] = W_sc[min(uint(n0) + tid, a.N - 1u)];
+    if (tid < uint(BM)) s_ar[tid] = Asc[min(uint(m0) + tid, a.M - 1u)];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto outTile = op.template get_destination_cooperative_tensor<decltype(sA), decltype(sB), OutT>();
     #pragma clang loop unroll(full)
     for (int i = 0; i < cTile.get_capacity(); ++i) {
         if (cTile.is_valid_element(i)) {
             auto idx = cTile.get_multidimensional_index(i);
-            fTile[i] = float(cTile[i]) * W_sc[min(uint(n0) + uint(idx[0]), a.N - 1u)] * Asc[min(uint(m0) + uint(idx[1]), a.M - 1u)];
+            outTile[i] = OutT(float(cTile[i]) * s_sr[idx[0]] * s_ar[idx[1]]);
         }
     }
-    device float* dst = partial + ulong(sp) * a.M * a.N;
-    auto tOut = tensor<device float, dextents<int32_t, 2>, tensor_inline>(dst, dextents<int32_t, 2>(int32_t(a.N), int32_t(a.M)));
-    fTile.store(tOut.template slice<BN, BM>(n0, m0));
+    device OutT* dst = partial + ulong(sp) * a.M * a.N;
+    auto tOut = tensor<device OutT, dextents<int32_t, 2>, tensor_inline>(dst, dextents<int32_t, 2>(int32_t(a.N), int32_t(a.M)));
+    outTile.store(tOut.template slice<BN, BM>(n0, m0));
 }
 
-template <int BM, int BN, int SG>
+template <int BM, int BN, int SG, typename OutT = float>
 inline void mg_run_w8a8_h512_nax_sk(
     device int8_t* A, device const float* Asc,
     device int8_t* W_i8, device const float* W_sc,
-    device float* partial, constant MgGemmArgs& a, uint3 tg)
+    device OutT* partial, constant MgGemmArgs& a, uint3 tg,
+    uint tid, threadgroup float* s_sr, threadgroup float* s_ar)
 {
     using namespace mpp::tensor_ops;
     const int n0 = int(tg.x) * BN, m0 = int(tg.y) * BM, sp = int(tg.z);
@@ -3694,64 +3699,97 @@ inline void mg_run_w8a8_h512_nax_sk(
     const array<int32_t, 2> strides = {1, int32_t(a.K)};
     auto tA = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(A + k0, dextents<int32_t, 2>(k_len, int32_t(a.M)), strides);
     auto tB = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(W_i8 + k0, dextents<int32_t, 2>(k_len, int32_t(a.N)), strides);
-    constexpr auto desc = matmul2d_descriptor(BM, BN, dynamic_extent, false, true, false, matmul2d_descriptor::mode::multiply);
+    constexpr auto desc = matmul2d_descriptor(BM, BN, dynamic_extent, false, true, true, matmul2d_descriptor::mode::multiply);
     matmul2d<desc, execution_simdgroups<SG>> op;
     auto sA = tA.template slice<dynamic_extent, BM>(0, m0);
     auto sB = tB.template slice<dynamic_extent, BN>(0, n0);
     auto cTile = op.template get_destination_cooperative_tensor<decltype(sA), decltype(sB), int32_t>();
     op.run(sA, sB, cTile);
-    auto fTile = op.template get_destination_cooperative_tensor<decltype(sA), decltype(sB), float>();
+    if (tid < uint(BN)) s_sr[tid] = W_sc[min(uint(n0) + tid, a.N - 1u)];
+    if (tid < uint(BM)) s_ar[tid] = Asc[min(uint(m0) + tid, a.M - 1u)];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto outTile = op.template get_destination_cooperative_tensor<decltype(sA), decltype(sB), OutT>();
     #pragma clang loop unroll(full)
     for (int i = 0; i < cTile.get_capacity(); ++i) {
         if (cTile.is_valid_element(i)) {
             auto idx = cTile.get_multidimensional_index(i);
-            fTile[i] = float(cTile[i]) * W_sc[min(uint(n0) + uint(idx[0]), a.N - 1u)] * Asc[min(uint(m0) + uint(idx[1]), a.M - 1u)];
+            outTile[i] = OutT(float(cTile[i]) * s_sr[idx[0]] * s_ar[idx[1]]);
         }
     }
-    device float* dst = partial + ulong(sp) * a.M * a.N;
-    auto tOut = tensor<device float, dextents<int32_t, 2>, tensor_inline>(dst, dextents<int32_t, 2>(int32_t(a.N), int32_t(a.M)));
-    fTile.store(tOut.template slice<BN, BM>(n0, m0));
+    device OutT* dst = partial + ulong(sp) * a.M * a.N;
+    auto tOut = tensor<device OutT, dextents<int32_t, 2>, tensor_inline>(dst, dextents<int32_t, 2>(int32_t(a.N), int32_t(a.M)));
+    outTile.store(tOut.template slice<BN, BM>(n0, m0));
 }
 
 [[kernel, max_total_threads_per_threadgroup(64)]]
-void mg_w4a8_h512_nax_16x32_sk(device int8_t* A [[buffer(0)]], device const float* Asc [[buffer(1)]], device uchar* W [[buffer(2)]], device const float* Wsc [[buffer(3)]], device float* P [[buffer(4)]], constant MgGemmArgs& a [[buffer(5)]], uint3 tg [[threadgroup_position_in_grid]]) {
-    mg_run_w4a8_h512_nax_sk<16, 32, 2>(A, Asc, W, Wsc, P, a, tg);
+void mg_w4a8_h512_nax_16x32_sk(device int8_t* A [[buffer(0)]], device const float* Asc [[buffer(1)]], device uchar* W [[buffer(2)]], device const float* Wsc [[buffer(3)]], device float* P [[buffer(4)]], constant MgGemmArgs& a [[buffer(5)]], uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float s_sr[32], s_ar[16];
+    mg_run_w4a8_h512_nax_sk<16, 32, 2, float>(A, Asc, W, Wsc, P, a, tg, tid, s_sr, s_ar);
 }
 [[kernel, max_total_threads_per_threadgroup(64)]]
-void mg_w8a8_h512_nax_16x32_sk(device int8_t* A [[buffer(0)]], device const float* Asc [[buffer(1)]], device int8_t* W [[buffer(2)]], device const float* Wsc [[buffer(3)]], device float* P [[buffer(4)]], constant MgGemmArgs& a [[buffer(5)]], uint3 tg [[threadgroup_position_in_grid]]) {
-    mg_run_w8a8_h512_nax_sk<16, 32, 2>(A, Asc, W, Wsc, P, a, tg);
+void mg_w8a8_h512_nax_16x32_sk(device int8_t* A [[buffer(0)]], device const float* Asc [[buffer(1)]], device int8_t* W [[buffer(2)]], device const float* Wsc [[buffer(3)]], device float* P [[buffer(4)]], constant MgGemmArgs& a [[buffer(5)]], uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float s_sr[32], s_ar[16];
+    mg_run_w8a8_h512_nax_sk<16, 32, 2, float>(A, Asc, W, Wsc, P, a, tg, tid, s_sr, s_ar);
 }
 [[kernel, max_total_threads_per_threadgroup(64)]]
-void mg_w4a8_h512_nax_16x64_sg2_sk(device int8_t* A [[buffer(0)]], device const float* Asc [[buffer(1)]], device uchar* W [[buffer(2)]], device const float* Wsc [[buffer(3)]], device float* P [[buffer(4)]], constant MgGemmArgs& a [[buffer(5)]], uint3 tg [[threadgroup_position_in_grid]]) {
-    mg_run_w4a8_h512_nax_sk<16, 64, 2>(A, Asc, W, Wsc, P, a, tg);
+void mg_w4a8_h512_nax_16x64_sg2_sk(device int8_t* A [[buffer(0)]], device const float* Asc [[buffer(1)]], device uchar* W [[buffer(2)]], device const float* Wsc [[buffer(3)]], device float* P [[buffer(4)]], constant MgGemmArgs& a [[buffer(5)]], uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float s_sr[64], s_ar[16];
+    mg_run_w4a8_h512_nax_sk<16, 64, 2, float>(A, Asc, W, Wsc, P, a, tg, tid, s_sr, s_ar);
 }
 [[kernel, max_total_threads_per_threadgroup(64)]]
-void mg_w8a8_h512_nax_16x64_sg2_sk(device int8_t* A [[buffer(0)]], device const float* Asc [[buffer(1)]], device int8_t* W [[buffer(2)]], device const float* Wsc [[buffer(3)]], device float* P [[buffer(4)]], constant MgGemmArgs& a [[buffer(5)]], uint3 tg [[threadgroup_position_in_grid]]) {
-    mg_run_w8a8_h512_nax_sk<16, 64, 2>(A, Asc, W, Wsc, P, a, tg);
+void mg_w8a8_h512_nax_16x64_sg2_sk(device int8_t* A [[buffer(0)]], device const float* Asc [[buffer(1)]], device int8_t* W [[buffer(2)]], device const float* Wsc [[buffer(3)]], device float* P [[buffer(4)]], constant MgGemmArgs& a [[buffer(5)]], uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float s_sr[64], s_ar[16];
+    mg_run_w8a8_h512_nax_sk<16, 64, 2, float>(A, Asc, W, Wsc, P, a, tg, tid, s_sr, s_ar);
 }
 [[kernel, max_total_threads_per_threadgroup(64)]]
-void mg_w4a8_h512_nax_32x32_sk(device int8_t* A [[buffer(0)]], device const float* Asc [[buffer(1)]], device uchar* W [[buffer(2)]], device const float* Wsc [[buffer(3)]], device float* P [[buffer(4)]], constant MgGemmArgs& a [[buffer(5)]], uint3 tg [[threadgroup_position_in_grid]]) {
-    mg_run_w4a8_h512_nax_sk<32, 32, 2>(A, Asc, W, Wsc, P, a, tg);
+void mg_w4a8_h512_nax_16x64_sg2_bf16(device int8_t* A [[buffer(0)]], device const float* Asc [[buffer(1)]], device uchar* W [[buffer(2)]], device const float* Wsc [[buffer(3)]], device bfloat* P [[buffer(4)]], constant MgGemmArgs& a [[buffer(5)]], uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float s_sr[64], s_ar[16];
+    mg_run_w4a8_h512_nax_sk<16, 64, 2, bfloat>(A, Asc, W, Wsc, P, a, tg, tid, s_sr, s_ar);
 }
 [[kernel, max_total_threads_per_threadgroup(64)]]
-void mg_w8a8_h512_nax_32x32_sk(device int8_t* A [[buffer(0)]], device const float* Asc [[buffer(1)]], device int8_t* W [[buffer(2)]], device const float* Wsc [[buffer(3)]], device float* P [[buffer(4)]], constant MgGemmArgs& a [[buffer(5)]], uint3 tg [[threadgroup_position_in_grid]]) {
-    mg_run_w8a8_h512_nax_sk<32, 32, 2>(A, Asc, W, Wsc, P, a, tg);
+void mg_w8a8_h512_nax_16x64_sg2_bf16(device int8_t* A [[buffer(0)]], device const float* Asc [[buffer(1)]], device int8_t* W [[buffer(2)]], device const float* Wsc [[buffer(3)]], device bfloat* P [[buffer(4)]], constant MgGemmArgs& a [[buffer(5)]], uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float s_sr[64], s_ar[16];
+    mg_run_w8a8_h512_nax_sk<16, 64, 2, bfloat>(A, Asc, W, Wsc, P, a, tg, tid, s_sr, s_ar);
 }
 [[kernel, max_total_threads_per_threadgroup(64)]]
-void mg_w4a8_h512_nax_32x64_sk(device int8_t* A [[buffer(0)]], device const float* Asc [[buffer(1)]], device uchar* W [[buffer(2)]], device const float* Wsc [[buffer(3)]], device float* P [[buffer(4)]], constant MgGemmArgs& a [[buffer(5)]], uint3 tg [[threadgroup_position_in_grid]]) {
-    mg_run_w4a8_h512_nax_sk<32, 64, 2>(A, Asc, W, Wsc, P, a, tg);
+void mg_w4a8_h512_nax_32x32_sk(device int8_t* A [[buffer(0)]], device const float* Asc [[buffer(1)]], device uchar* W [[buffer(2)]], device const float* Wsc [[buffer(3)]], device float* P [[buffer(4)]], constant MgGemmArgs& a [[buffer(5)]], uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float s_sr[32], s_ar[32];
+    mg_run_w4a8_h512_nax_sk<32, 32, 2, float>(A, Asc, W, Wsc, P, a, tg, tid, s_sr, s_ar);
 }
 [[kernel, max_total_threads_per_threadgroup(64)]]
-void mg_w8a8_h512_nax_32x64_sk(device int8_t* A [[buffer(0)]], device const float* Asc [[buffer(1)]], device int8_t* W [[buffer(2)]], device const float* Wsc [[buffer(3)]], device float* P [[buffer(4)]], constant MgGemmArgs& a [[buffer(5)]], uint3 tg [[threadgroup_position_in_grid]]) {
-    mg_run_w8a8_h512_nax_sk<32, 64, 2>(A, Asc, W, Wsc, P, a, tg);
+void mg_w8a8_h512_nax_32x32_sk(device int8_t* A [[buffer(0)]], device const float* Asc [[buffer(1)]], device int8_t* W [[buffer(2)]], device const float* Wsc [[buffer(3)]], device float* P [[buffer(4)]], constant MgGemmArgs& a [[buffer(5)]], uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float s_sr[32], s_ar[32];
+    mg_run_w8a8_h512_nax_sk<32, 32, 2, float>(A, Asc, W, Wsc, P, a, tg, tid, s_sr, s_ar);
 }
 [[kernel, max_total_threads_per_threadgroup(64)]]
-void mg_w4a8_h512_nax_64x64_sk(device int8_t* A [[buffer(0)]], device const float* Asc [[buffer(1)]], device uchar* W [[buffer(2)]], device const float* Wsc [[buffer(3)]], device float* P [[buffer(4)]], constant MgGemmArgs& a [[buffer(5)]], uint3 tg [[threadgroup_position_in_grid]]) {
-    mg_run_w4a8_h512_nax_sk<64, 64, 2>(A, Asc, W, Wsc, P, a, tg);
+void mg_w4a8_h512_nax_32x64_sk(device int8_t* A [[buffer(0)]], device const float* Asc [[buffer(1)]], device uchar* W [[buffer(2)]], device const float* Wsc [[buffer(3)]], device float* P [[buffer(4)]], constant MgGemmArgs& a [[buffer(5)]], uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float s_sr[64], s_ar[32];
+    mg_run_w4a8_h512_nax_sk<32, 64, 2, float>(A, Asc, W, Wsc, P, a, tg, tid, s_sr, s_ar);
 }
 [[kernel, max_total_threads_per_threadgroup(64)]]
-void mg_w8a8_h512_nax_64x64_sk(device int8_t* A [[buffer(0)]], device const float* Asc [[buffer(1)]], device int8_t* W [[buffer(2)]], device const float* Wsc [[buffer(3)]], device float* P [[buffer(4)]], constant MgGemmArgs& a [[buffer(5)]], uint3 tg [[threadgroup_position_in_grid]]) {
-    mg_run_w8a8_h512_nax_sk<64, 64, 2>(A, Asc, W, Wsc, P, a, tg);
+void mg_w8a8_h512_nax_32x64_sk(device int8_t* A [[buffer(0)]], device const float* Asc [[buffer(1)]], device int8_t* W [[buffer(2)]], device const float* Wsc [[buffer(3)]], device float* P [[buffer(4)]], constant MgGemmArgs& a [[buffer(5)]], uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float s_sr[64], s_ar[32];
+    mg_run_w8a8_h512_nax_sk<32, 64, 2, float>(A, Asc, W, Wsc, P, a, tg, tid, s_sr, s_ar);
+}
+[[kernel, max_total_threads_per_threadgroup(64)]]
+void mg_w4a8_h512_nax_32x64_bf16(device int8_t* A [[buffer(0)]], device const float* Asc [[buffer(1)]], device uchar* W [[buffer(2)]], device const float* Wsc [[buffer(3)]], device bfloat* P [[buffer(4)]], constant MgGemmArgs& a [[buffer(5)]], uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float s_sr[64], s_ar[32];
+    mg_run_w4a8_h512_nax_sk<32, 64, 2, bfloat>(A, Asc, W, Wsc, P, a, tg, tid, s_sr, s_ar);
+}
+[[kernel, max_total_threads_per_threadgroup(64)]]
+void mg_w8a8_h512_nax_32x64_bf16(device int8_t* A [[buffer(0)]], device const float* Asc [[buffer(1)]], device int8_t* W [[buffer(2)]], device const float* Wsc [[buffer(3)]], device bfloat* P [[buffer(4)]], constant MgGemmArgs& a [[buffer(5)]], uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float s_sr[64], s_ar[32];
+    mg_run_w8a8_h512_nax_sk<32, 64, 2, bfloat>(A, Asc, W, Wsc, P, a, tg, tid, s_sr, s_ar);
+}
+[[kernel, max_total_threads_per_threadgroup(64)]]
+void mg_w4a8_h512_nax_64x64_sk(device int8_t* A [[buffer(0)]], device const float* Asc [[buffer(1)]], device uchar* W [[buffer(2)]], device const float* Wsc [[buffer(3)]], device float* P [[buffer(4)]], constant MgGemmArgs& a [[buffer(5)]], uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float s_sr[64], s_ar[64];
+    mg_run_w4a8_h512_nax_sk<64, 64, 2, float>(A, Asc, W, Wsc, P, a, tg, tid, s_sr, s_ar);
+}
+[[kernel, max_total_threads_per_threadgroup(64)]]
+void mg_w8a8_h512_nax_64x64_sk(device int8_t* A [[buffer(0)]], device const float* Asc [[buffer(1)]], device int8_t* W [[buffer(2)]], device const float* Wsc [[buffer(3)]], device float* P [[buffer(4)]], constant MgGemmArgs& a [[buffer(5)]], uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float s_sr[64], s_ar[64];
+    mg_run_w8a8_h512_nax_sk<64, 64, 2, float>(A, Asc, W, Wsc, P, a, tg, tid, s_sr, s_ar);
 }
 
 // 224 TFLOPS Turbo Prefill W4A8 & W8A8 Per-Channel 64x64 sg2 (dynamic_extent K + 2D L2-Swizzle!)
@@ -3995,6 +4033,69 @@ void mg_w4a8_h512_pf_128x64_sg4_f32(device int8_t* A [[buffer(0)]], device const
 void mg_w8a8_h512_pf_128x64_sg4_f32(device int8_t* A [[buffer(0)]], device const float* Asc [[buffer(1)]], device int8_t* W [[buffer(2)]], device const float* Wsc [[buffer(3)]], device float* C [[buffer(4)]], constant MgGemmArgs& a [[buffer(5)]], uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float s_sr[64], s_ar[128];
     mg_run_w8a8_h512_pf<128, 64, 4, false, float>(A, Asc, W, Wsc, C, a, tg, tid, s_sr, s_ar);
+}
+
+// Wave 20: Instant (~3 ms) GPU W8_H512 -> W4_H512 MSE-clipped lm_head_draft quantizer!
+// Cuts DFlash-2 draft lm_head read 2x (1.34 GB -> 0.67 GB) while Target Verify stays 100% exact 8-bit!
+// Grid: ((N + 7) / 8, 1, 1), TG: (256, 1, 1) -> 1 simdgroup per row (K must be multiple of 128)
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void mg_quant_w8_to_w4_h512(
+    device const char4* src_i8 [[buffer(0)]],
+    device const float* src_sc [[buffer(1)]],
+    device uchar2* dst_q4      [[buffer(2)]],
+    device float* dst_sc       [[buffer(3)]],
+    constant uint2& nk         [[buffer(4)]], // x=N, y=K
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint r = tg_id * 8u + sg;
+    if (r >= nk.x) return;
+    const uint K4 = nk.y >> 2;
+    device const char4* srow = src_i8 + ulong(r) * K4;
+    device uchar2* drow = dst_q4 + ulong(r) * K4;
+
+    float am = 0.0f;
+    for (uint i = lane; i < K4; i += 32u) {
+        const char4 v = srow[i];
+        am = max(am, max(max(fabs(float(v.x)), fabs(float(v.y))), max(fabs(float(v.z)), fabs(float(v.w)))));
+    }
+    am = simd_max(am);
+    if (am < 1e-6f) {
+        if (lane == 0u) dst_sc[r] = 0.0f;
+        for (uint i = lane; i < K4; i += 32u) drow[i] = uchar2(0u, 0u);
+        return;
+    }
+
+    // 4-point MSE clip search in registers (identical to tools/quantize_mgq.cpp!)
+    constexpr float kClips[4] = {1.00f, 0.92f, 0.84f, 0.76f};
+    float best_sc = am / 7.5f;
+    float best_err = 1e30f;
+    #pragma clang loop unroll(full)
+    for (uint ci = 0u; ci < 4u; ++ci) {
+        const float sc = (am * kClips[ci]) / 7.5f;
+        const float inv = 1.0f / sc;
+        float err = 0.0f;
+        for (uint i = lane; i < K4; i += 32u) {
+            const float4 v = float4(srow[i]);
+            const float4 q = clamp(rint(v * inv), -8.0f, 7.0f);
+            const float4 d = v - q * sc;
+            err += dot(d, d);
+        }
+        err = simd_sum(err);
+        if (err < best_err) { best_err = err; best_sc = sc; }
+    }
+    if (lane == 0u) dst_sc[r] = best_sc * src_sc[r];
+    const float inv = 1.0f / best_sc;
+    for (uint i = lane; i < K4; i += 32u) {
+        const float4 v = float4(srow[i]);
+        const int q0 = int(clamp(rint(v.x * inv), -8.0f, 7.0f));
+        const int q1 = int(clamp(rint(v.y * inv), -8.0f, 7.0f));
+        const int q2 = int(clamp(rint(v.z * inv), -8.0f, 7.0f));
+        const int q3 = int(clamp(rint(v.w * inv), -8.0f, 7.0f));
+        drow[i] = uchar2(uchar((q0 & 0xF) | ((q1 & 0xF) << 4)),
+                         uchar((q2 & 0xF) | ((q3 & 0xF) << 4)));
+    }
 }
 #endif
 

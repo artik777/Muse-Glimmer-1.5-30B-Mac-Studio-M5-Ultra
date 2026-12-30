@@ -4,6 +4,13 @@
 #ifdef __METAL_VERSION__
 #include <metal_stdlib>
 using namespace metal;
+typedef ulong mg_u64;
+#else
+#include <cstdint>
+typedef uint64_t mg_u64;
+#endif
+
+#ifdef __METAL_VERSION__
 
 inline float mg_sigmoid(float x) {
     return 1.0f / (1.0f + precise::exp(-x));
@@ -149,11 +156,11 @@ struct MgAttnArgs {
 };
 
 struct MgTreeOut {
-    uint tokens[32];     // tokens[0] = anchor, tokens[1..n_nodes-1] = adaptive tree drafts
-    uint parent[32];     // parent[0] = 0xffffffff, parent[k] < k
-    uint depth[32];      // depth[0] = 0, depth[k] in 1..15
-    uint anc_mask[32];   // bitmask of ancestors including self (32 bits -> up to 32 nodes!)
-    uint n_nodes;        // 16 (high-confidence code / Prompt-Copy) or 32 (branching prose/chat tree!)
+    uint tokens[64];     // tokens[0] = anchor, tokens[1..n_nodes-1] = adaptive tree drafts
+    uint parent[64];     // parent[0] = 0xffffffff, parent[k] < k
+    uint depth[64];      // depth[0] = 0, depth[k] in 1..15
+    mg_u64 anc_mask[64]; // bitmask of ancestors including self (64 bits -> up to 64 nodes!)
+    uint n_nodes;        // 16, 32, or 64 adaptive Best-First tree nodes!
     uint pad[3];
 };
 

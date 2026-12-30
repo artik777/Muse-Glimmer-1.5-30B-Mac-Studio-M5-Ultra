@@ -34,7 +34,7 @@ void mg_attn_gqa16_split(
     const uint k_min = (is_sliding && (q_pos + 1u) > a.window) ? (q_pos + 1u - a.window) : 0u;
     const uint k_end = a.is_tree ? (a.start_pos + a.rows) : (q_pos + 1u);
     const uint total_k = k_end - k_min;
-    const uint r_mask = a.is_tree ? (tree_gpu ? tree_buf->anc_mask[r] : a.tree_mask[r]) : 0xffffffffu;
+    const ulong r_mask = a.is_tree ? (tree_gpu ? tree_buf->anc_mask[r] : ulong(a.tree_mask[r])) : ~0ul;
 
     const uint chunk = (total_k + a.splits - 1u) / a.splits;
     const uint sp_start = k_min + sp * chunk;
@@ -93,7 +93,7 @@ void mg_attn_gqa16_split(
         const uint t_start = max(sp_start, a.start_pos);
         for (uint kp = t_start; kp < sp_end; ++kp) {
             const uint tr = kp - a.start_pos;
-            if (((r_mask >> tr) & 1u) == 0u) continue;
+            if (((r_mask >> tr) & 1ul) == 0ul) continue;
             const uint cpos = is_sliding ? (kp & a.ring_mask) : kp;
             const ulong kv_off = (ulong(cpos) * MG_KV_HEADS + kvh) * MG_HEAD_DIM + (lane << 2);
             const float4 kv = mg_load_bf16x4(k_cache + kv_off);
@@ -408,7 +408,7 @@ void mg_attn_reduce_gated_i8_h512(
 template <typename TQ, typename TK, typename TV, typename TO>
 inline void mg_ft_bf16_tile(
     thread TQ& tQ, thread TK& tK, thread TV& tV, thread TO& O,
-    float sm_scale, uint fn, uint valid_lo, uint valid_hi, uint bit_mask,
+    float sm_scale, uint fn, uint valid_lo, uint valid_hi, ulong bit_mask,
     bool is_interior, bool use_bitmask,
     thread float& m0, thread float& m1, thread float& l0, thread float& l1)
 {
@@ -438,7 +438,7 @@ inline void mg_ft_bf16_tile(
         for (uint i = 0u; i < 16u; ++i) {
             const uint ck = ((i >> 3) << 4) + fn + (i & 3u);
             const bool ok = use_bitmask
-                ? ((ck < valid_hi) && (((bit_mask >> (valid_lo + ck)) & 1u) != 0u))
+                ? ((ck < valid_hi) && (((bit_mask >> (valid_lo + ck)) & 1ul) != 0ul))
                 : (ck >= valid_lo && ck < valid_hi);
             const float v = ok ? (S[i] * sm_scale) : -INFINITY;
             S[i] = v;
@@ -572,25 +572,28 @@ void mg_attn_nax_gqa16_split(
     }
 
     if (do_suf && active) {
-        const uint r_mask = tree_gpu ? tree_buf->anc_mask[r] : a.tree_mask[r];
-        const uint c0 = is_sliding ? (a.start_pos & a.ring_mask) : a.start_pos;
-        const uint len_a = is_sliding ? min(a.rows, (a.ring_mask + 1u) - c0) : a.rows;
-        const uint len_b = a.rows - len_a;
-        if (len_a > 0u) {
-            tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tK(
-                k_base + ulong(c0) * ulong(step_stride),
-                dextents<int32_t, 2>(128, int(len_a)), array<int32_t, 2>({1, step_stride}));
-            tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tV(
-                v_base + ulong(c0) * ulong(step_stride),
-                dextents<int32_t, 2>(128, int(len_a)), array<int32_t, 2>({1, step_stride}));
-            mg_ft_bf16_tile(tQ, tK, tV, O, a.sm_scale, fn, 0u, len_a, r_mask, false, true, m0, m1, l0, l1);
-        }
-        if (len_b > 0u) {
-            tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tK(
-                k_base, dextents<int32_t, 2>(128, int(len_b)), array<int32_t, 2>({1, step_stride}));
-            tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tV(
-                v_base, dextents<int32_t, 2>(128, int(len_b)), array<int32_t, 2>({1, step_stride}));
-            mg_ft_bf16_tile(tQ, tK, tV, O, a.sm_scale, fn, len_a, len_b, r_mask, false, true, m0, m1, l0, l1);
+        const ulong r_mask = tree_gpu ? tree_buf->anc_mask[r] : ulong(a.tree_mask[r]);
+        for (uint sr = 0u; sr < a.rows; sr += 32u) {
+            const uint slen = min(32u, a.rows - sr);
+            const uint c0 = is_sliding ? ((a.start_pos + sr) & a.ring_mask) : (a.start_pos + sr);
+            const uint len_a = is_sliding ? min(slen, (a.ring_mask + 1u) - c0) : slen;
+            const uint len_b = slen - len_a;
+            if (len_a > 0u) {
+                tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tK(
+                    k_base + ulong(c0) * ulong(step_stride),
+                    dextents<int32_t, 2>(128, int(len_a)), array<int32_t, 2>({1, step_stride}));
+                tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tV(
+                    v_base + ulong(c0) * ulong(step_stride),
+                    dextents<int32_t, 2>(128, int(len_a)), array<int32_t, 2>({1, step_stride}));
+                mg_ft_bf16_tile(tQ, tK, tV, O, a.sm_scale, fn, sr, len_a, r_mask, false, true, m0, m1, l0, l1);
+            }
+            if (len_b > 0u) {
+                tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tK(
+                    k_base, dextents<int32_t, 2>(128, int(len_b)), array<int32_t, 2>({1, step_stride}));
+                tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tV(
+                    v_base, dextents<int32_t, 2>(128, int(len_b)), array<int32_t, 2>({1, step_stride}));
+                mg_ft_bf16_tile(tQ, tK, tV, O, a.sm_scale, fn, sr + len_a, len_b, r_mask, false, true, m0, m1, l0, l1);
+            }
         }
     }
 
@@ -614,10 +617,8 @@ void mg_attn_nax_gqa16_split(
 // -----------------------------------------------------------------------------
 // 5. Wave 14: DIRECT-DEVICE GQA-16 FULL-REUSE 32x64 NAX FlashAttention + Sigmoid Gate!
 //    Grid: (MG_KV_HEADS=2, (rows + 1) / 2, 1), TG: (128, 1, 1)
-//    All 16 Q-heads x 2 rows share 1 K/V tile -> 8x less KV traffic, ZERO smKV copy,
-//    64-key blocks (2x fewer barriers), 64-aligned sliding k_min -> ZERO ring wrap!
-//    2.55x faster than 32x32 smKV FlashAttention (78.6 ms -> 30.8 ms on 39 sliding layers!).
-// -----------------------------------------------------------------------------
+// Wave 20: 0 B Threadgroup SRAM Metal 4 NAX GQA=16 Multi-Row Causal Prefill (BF16 Sliding)!
+// Uses execution_simdgroup 16x32x128 directly in registers (R=4 rows/TG, ZERO smQ/smS/smP, ZERO barriers!).
 [[kernel, max_total_threads_per_threadgroup(128)]]
 void mg_attn_nax_prefill_gated(
     device const bfloat* q [[buffer(0)]],
@@ -627,144 +628,66 @@ void mg_attn_nax_prefill_gated(
     device bfloat* out [[buffer(4)]],
     constant MgAttnArgs& a [[buffer(5)]],
     uint2 tg [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]])
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
 {
     using namespace mpp::tensor_ops;
     const uint kvh = tg.x;
-    const uint r0  = tg.y * 2u;
-    if (kvh >= MG_KV_HEADS || r0 >= a.rows) return;
+    const uint n_rtiles = (a.rows + 3u) >> 2;
+    const uint r = (n_rtiles - 1u - tg.y) * 4u + sg;
+    if (kvh >= MG_KV_HEADS || r >= a.rows) return;
 
-    const uint h0 = kvh * MG_GQA_RATIO;
-    const uint M = min(2u, a.rows - r0);
     const bool is_sliding = (a.ring_mask != 0u);
-    const uint min_qpos = a.start_pos + r0;
-    const uint max_qpos = a.start_pos + r0 + M - 1u;
-    const uint k_min_all = (is_sliding && (min_qpos + 1u) > a.window) ? (min_qpos + 1u - a.window) : 0u;
-    const uint k_min_aligned = k_min_all & ~63u;
-    const uint k_end_all = max_qpos + 1u;
+    const uint q_pos = a.start_pos + r;
+    const uint k_min_r = (is_sliding && (q_pos + 1u) > a.window) ? (q_pos + 1u - a.window) : 0u;
+    const uint k_end_r = q_pos + 1u;
+    const uint k_start = k_min_r & ~31u;
 
-    threadgroup bfloat smQ[32 * 128];   // 8 KB
-    threadgroup float  smS[32 * 64];    // 8 KB
-    threadgroup bfloat smP[32 * 64];    // 4 KB
-    threadgroup float  row_m[32], row_l[32], row_alpha[32];
+    const int step_stride = int(MG_KV_HEADS * MG_HEAD_DIM);
+    device bfloat* q_base = const_cast<device bfloat*>(q) + (ulong(r) * MG_HEADS + kvh * 16u) * MG_HEAD_DIM;
+    device bfloat* k_base = k_cache + ulong(kvh) * MG_HEAD_DIM;
+    device bfloat* v_base = v_cache + ulong(kvh) * MG_HEAD_DIM;
+    tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tQ(q_base, dextents<int32_t, 2>(128, 16));
 
-    constexpr float LOG2E = 1.4426950408889634f;
-    const float qscale = a.sm_scale * LOG2E;
-    for (uint i = tid; i < 32u * 32u; i += 128u) {
-        const uint qr = i >> 5, d4 = i & 31u, r = qr >> 4, hi = qr & 15u;
-        float4 qv = (r < M) ? (mg_load_bf16x4(q + (ulong(r0 + r) * MG_HEADS + (h0 + hi)) * MG_HEAD_DIM + (d4 << 2)) * qscale) : float4(0.0f);
-        *reinterpret_cast<threadgroup uint2*>(smQ + qr * 128u + (d4 << 2)) = mg_pack_bf16x4(qv);
-    }
-    if (tid < 32u) { row_m[tid] = -INFINITY; row_l[tid] = 0.0f; row_alpha[tid] = 1.0f; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    auto tQ = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>(smQ, dextents<int32_t, 2>(128, 32));
-    auto tP = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>(smP, dextents<int32_t, 2>(64, 32));
-    auto tS = tensor<threadgroup float,  dextents<int32_t, 2>, tensor_inline>(smS, dextents<int32_t, 2>(64, 32));
-    const int k_cap = int(a.kv_stride);
-    auto tK = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(k_cache + kvh * MG_HEAD_DIM, dextents<int32_t, 2>(128, k_cap), array<int32_t, 2>{1, int32_t(MG_KV_HEADS * MG_HEAD_DIM)});
-    auto tV = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(v_cache + kvh * MG_HEAD_DIM, dextents<int32_t, 2>(128, k_cap), array<int32_t, 2>{1, int32_t(MG_KV_HEADS * MG_HEAD_DIM)});
-
-    constexpr auto dQK = matmul2d_descriptor(32, 64, 128, false, true,  false, matmul2d_descriptor::mode::multiply);
-    constexpr auto dPV = matmul2d_descriptor(32, 128, 64, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
-    matmul2d<dQK, execution_simdgroups<4>> opQK;
-    matmul2d<dPV, execution_simdgroups<4>> opPV;
-
-    auto sP0 = tP.slice<64, 32>(0, 0);
-    auto sV0 = tV.slice<128, 64>(0, 0);
-    auto accO = opPV.get_destination_cooperative_tensor<decltype(sP0), decltype(sV0), float>();
+    constexpr auto dO = matmul2d_descriptor(16, 128, 32, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<dO, execution_simdgroup> opO;
+    auto O = opO.get_destination_cooperative_tensor<
+        tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>,
+        tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>, float>();
     #pragma clang loop unroll(full)
-    for (int i = 0; i < accO.get_capacity(); ++i) if (accO.is_valid_element(i)) accO[i] = 0.0f;
+    for (ushort i = 0u; i < 64u; ++i) O[i] = 0.0f;
 
-    const uint qr = tid >> 2, sub = tid & 3u, r_me = qr >> 4;
-    const uint q_pos_me = a.start_pos + r0 + r_me;
-    const uint k_min_me = (is_sliding && (q_pos_me + 1u) > a.window) ? (q_pos_me + 1u - a.window) : 0u;
+    float m0 = -INFINITY, m1 = -INFINITY;
+    float l0 = 0.0f, l1 = 0.0f;
+    const uint fm = ((lane & 6u) >> 1) + ((lane & 16u) >> 2);
+    const uint fn = ((lane & 1u) << 2) + (lane & 8u);
 
-    for (uint kb = k_min_aligned; kb < k_end_all; kb += 64u) {
-        const uint klen = min(64u, k_end_all - kb);
-        const uint cbase = is_sliding ? (kb & a.ring_mask) : kb;
-
-        auto sQ = tQ.slice<128, 32>(0, 0);
-        auto sK = tK.slice<128, 64>(0, int(cbase));
-        auto sS = tS.slice<64, 32>(0, 0);
-        opQK.run(sQ, sK, sS);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        {
-            float vals[16];
-            float bm = -INFINITY;
-            const uint j0 = sub * 16u;
-            const bool interior = (r_me < M && kb >= k_min_me && (kb + 63u) <= q_pos_me);
-            if (interior) {
-                #pragma clang loop unroll(full)
-                for (uint k = 0u; k < 16u; ++k) {
-                    const float sc = smS[qr * 64u + j0 + k];
-                    vals[k] = sc;
-                    bm = max(bm, sc);
-                }
-            } else {
-                #pragma clang loop unroll(full)
-                for (uint k = 0u; k < 16u; ++k) {
-                    const uint j = j0 + k;
-                    float sc = -INFINITY;
-                    if (j < klen && r_me < M) {
-                        const uint kp = kb + j;
-                        if (kp >= k_min_me && kp <= q_pos_me) sc = smS[qr * 64u + j];
-                    }
-                    vals[k] = sc;
-                    bm = max(bm, sc);
-                }
-            }
-            bm = max(bm, simd_shuffle_xor(bm, 1));
-            bm = max(bm, simd_shuffle_xor(bm, 2));
-
-            const float m_old = row_m[qr];
-            const float m_new = max(m_old, bm);
-            const float alpha = (m_old == -INFINITY) ? 0.0f : fast::exp2(m_old - m_new);
-            float bl = 0.0f;
-            #pragma clang loop unroll(full)
-            for (uint k = 0u; k < 16u; ++k) {
-                const float p = (vals[k] > -1e30f) ? fast::exp2(vals[k] - m_new) : 0.0f;
-                smP[qr * 64u + j0 + k] = bfloat(p);
-                bl += p;
-            }
-            bl += simd_shuffle_xor(bl, 1);
-            bl += simd_shuffle_xor(bl, 2);
-            if (sub == 0u) {
-                row_m[qr] = m_new;
-                row_l[qr] = row_l[qr] * alpha + bl;
-                row_alpha[qr] = alpha;
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        #pragma clang loop unroll(full)
-        for (int i = 0; i < accO.get_capacity(); ++i) {
-            if (accO.is_valid_element(i)) {
-                auto idx = accO.get_multidimensional_index(i);
-                accO[i] *= row_alpha[idx[1]];
-            }
-        }
-        auto sP = tP.slice<64, 32>(0, 0);
-        auto sV = tV.slice<128, 64>(0, int(cbase));
-        opPV.run(sP, sV, accO);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint kb = k_start; kb < k_end_r; kb += 32u) {
+        const uint cpos0 = is_sliding ? (kb & a.ring_mask) : kb;
+        const uint avail = min(32u, k_end_r - kb);
+        tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tK(
+            k_base + ulong(cpos0) * ulong(step_stride),
+            dextents<int32_t, 2>(128, int(avail)), array<int32_t, 2>({1, step_stride}));
+        tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tV(
+            v_base + ulong(cpos0) * ulong(step_stride),
+            dextents<int32_t, 2>(128, int(avail)), array<int32_t, 2>({1, step_stride}));
+        const bool interior = (avail == 32u && kb >= k_min_r);
+        const uint vlo = (k_min_r > kb) ? (k_min_r - kb) : 0u;
+        mg_ft_bf16_tile(tQ, tK, tV, O, a.sm_scale, fn, vlo, avail, 0ul, interior, false, m0, m1, l0, l1);
     }
 
-    // Finalize: normalize by row_l and apply fused sigmoid(gate) directly into out!
+    const float inv_l0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
+    const float inv_l1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
     #pragma clang loop unroll(full)
-    for (int i = 0; i < accO.get_capacity(); ++i) {
-        if (accO.is_valid_element(i)) {
-            auto idx = accO.get_multidimensional_index(i);
-            const uint d = uint(idx[0]), qr_i = uint(idx[1]), r = qr_i >> 4, hi = qr_i & 15u;
-            if (r < M) {
-                const float inv_l = (row_l[qr_i] > 0.0f) ? (1.0f / row_l[qr_i]) : 0.0f;
-                const ulong off = (ulong(r0 + r) * MG_HEADS + (h0 + hi)) * MG_HEAD_DIM + d;
-                const float gv = float(gate[off]);
-                const float sg = 1.0f / (1.0f + precise::exp(-gv));
-                out[off] = bfloat((accO[i] * inv_l) * sg);
-            }
-        }
+    for (uint qi = 0u; qi < 16u; ++qi) {
+        const uint h = kvh * 16u + fm + ((qi & 1u) << 3);
+        const uint d = ((qi >> 1) << 4) + fn;
+        const float inv_l = (qi & 1u) ? inv_l1 : inv_l0;
+        const ulong off = (ulong(r) * MG_HEADS + h) * MG_HEAD_DIM + d;
+        const float4 g4 = mg_load_bf16x4(gate + off);
+        const float4 sg4 = 1.0f / (1.0f + precise::exp(-g4));
+        const float4 y4 = float4(O[4u * qi + 0u], O[4u * qi + 1u], O[4u * qi + 2u], O[4u * qi + 3u]) * (inv_l * sg4);
+        *reinterpret_cast<device uint2*>(out + off) = mg_pack_bf16x4(y4);
     }
 }
 
@@ -801,7 +724,7 @@ void mg_attn_gqa16_split_i8(
     const bool tree_gpu = ((a.is_tree & 2u) != 0u);
     const uint q_pos = a.is_tree ? (a.start_pos + (tree_gpu ? tree_buf->depth[r] : a.tree_depth[r])) : (a.start_pos + r);
     const uint k_end = a.is_tree ? (a.start_pos + a.rows) : (q_pos + 1u);
-    const uint r_mask = a.is_tree ? (tree_gpu ? tree_buf->anc_mask[r] : a.tree_mask[r]) : 0xffffffffu;
+    const ulong r_mask = a.is_tree ? (tree_gpu ? tree_buf->anc_mask[r] : ulong(a.tree_mask[r])) : ~0ul;
 
     const uint chunk = (k_end + a.splits - 1u) / a.splits;
     const uint sp_start = sp * chunk;
@@ -851,7 +774,7 @@ void mg_attn_gqa16_split_i8(
         const uint t_start = max(sp_start, a.start_pos);
         for (uint kp = t_start; kp < sp_end; ++kp) {
             const uint tr = kp - a.start_pos;
-            if (((r_mask >> tr) & 1u) == 0u) continue;
+            if (((r_mask >> tr) & 1ul) == 0ul) continue;
             const ulong sc_idx = ulong(kp) * MG_KV_HEADS + kvh;
             const ulong kv_off = sc_idx * MG_HEAD_DIM + (lane << 2);
             const float4 kv = mg_load_i8x4(k_cache + kv_off, float(k_scale[sc_idx]));
@@ -1049,18 +972,21 @@ void mg_attn_nax_gqa16_split_i8(
     }
 
     if (do_suf && active) {
-        const uint r_mask = tree_gpu ? tree_buf->anc_mask[r] : a.tree_mask[r];
-        const uint kb = a.start_pos;
-        const uint avail = a.rows;
-        const float ks_lane = (lane < avail) ? (float(k_scale[ulong(kb + lane) * MG_KV_HEADS + kvh]) * a.sm_scale) : 0.0f;
-        const float vs_lane = (lane < avail) ? float(v_scale[ulong(kb + lane) * MG_KV_HEADS + kvh]) : 0.0f;
-        tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tK(
-            k_base + ulong(kb) * ulong(step_stride),
-            dextents<int32_t, 2>(128, int(avail)), array<int32_t, 2>({1, step_stride}));
-        tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tV(
-            v_base + ulong(kb) * ulong(step_stride),
-            dextents<int32_t, 2>(128, int(avail)), array<int32_t, 2>({1, step_stride}));
-        mg_ft_i8_tile(tQ, tK, tV, O, ks_lane, vs_lane, fn, avail, r_mask, false, true, m0, m1, l0, l1);
+        const ulong r_mask = tree_gpu ? tree_buf->anc_mask[r] : ulong(a.tree_mask[r]);
+        for (uint sr = 0u; sr < a.rows; sr += 32u) {
+            const uint kb = a.start_pos + sr;
+            const uint avail = min(32u, a.rows - sr);
+            const uint mask32 = uint((r_mask >> sr) & 0xfffffffful);
+            const float ks_lane = (lane < avail) ? (float(k_scale[ulong(kb + lane) * MG_KV_HEADS + kvh]) * a.sm_scale) : 0.0f;
+            const float vs_lane = (lane < avail) ? float(v_scale[ulong(kb + lane) * MG_KV_HEADS + kvh]) : 0.0f;
+            tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tK(
+                k_base + ulong(kb) * ulong(step_stride),
+                dextents<int32_t, 2>(128, int(avail)), array<int32_t, 2>({1, step_stride}));
+            tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tV(
+                v_base + ulong(kb) * ulong(step_stride),
+                dextents<int32_t, 2>(128, int(avail)), array<int32_t, 2>({1, step_stride}));
+            mg_ft_i8_tile(tQ, tK, tV, O, ks_lane, vs_lane, fn, avail, mask32, false, true, m0, m1, l0, l1);
+        }
     }
 
     if (!active) return;
@@ -1081,7 +1007,8 @@ void mg_attn_nax_gqa16_split_i8(
 }
 
 // Wave 14: DIRECT-DEVICE INT8 KV GQA-16 FULL-REUSE 32x64 NAX FlashAttention + Sigmoid Gate!
-// Hardware bfloat x int8_t NAX directly on INT8 KV cache -> ZERO smKV copy, 2.51x faster at 16K!
+// Wave 20: 0 B Threadgroup SRAM Metal 4 NAX GQA=16 Multi-Row INT8-KV Causal Prefill (Full NoPE Layers)!
+// Hardware bfloat x int8_t NAX + register simd_shuffle scales, R=4 rows/TG, ZERO SRAM, ZERO barriers!
 [[kernel, max_total_threads_per_threadgroup(128)]]
 void mg_attn_nax_prefill_gated_i8(
     device const bfloat* q [[buffer(0)]],
@@ -1093,131 +1020,60 @@ void mg_attn_nax_prefill_gated_i8(
     device bfloat* out [[buffer(6)]],
     constant MgAttnArgs& a [[buffer(7)]],
     uint2 tg [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]])
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
 {
     using namespace mpp::tensor_ops;
-    const uint kvh = tg.x, r0 = tg.y * 2u;
-    if (kvh >= MG_KV_HEADS || r0 >= a.rows) return;
+    const uint kvh = tg.x;
+    const uint n_rtiles = (a.rows + 3u) >> 2;
+    const uint r = (n_rtiles - 1u - tg.y) * 4u + sg;
+    if (kvh >= MG_KV_HEADS || r >= a.rows) return;
 
-    const uint h0 = kvh * MG_GQA_RATIO;
-    const uint M = min(2u, a.rows - r0);
-    const uint k_end_all = a.start_pos + r0 + M;
+    const uint k_end_r = a.start_pos + r + 1u;
+    const int step_stride = int(MG_KV_HEADS * MG_HEAD_DIM);
+    device bfloat* q_base = const_cast<device bfloat*>(q) + (ulong(r) * MG_HEADS + kvh * 16u) * MG_HEAD_DIM;
+    device int8_t* k_base = k_cache + ulong(kvh) * MG_HEAD_DIM;
+    device int8_t* v_base = v_cache + ulong(kvh) * MG_HEAD_DIM;
+    tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tQ(q_base, dextents<int32_t, 2>(128, 16));
 
-    threadgroup bfloat smQ[32 * 128];   // 8 KB
-    threadgroup float  smS[32 * 64];    // 8 KB
-    threadgroup bfloat smP[32 * 64];    // 4 KB
-    threadgroup float  s_ks[64], s_vs[64];
-    threadgroup float  row_m[32], row_l[32], row_alpha[32];
-
-    constexpr float LOG2E = 1.4426950408889634f;
-    const float qscale = a.sm_scale * LOG2E;
-    for (uint i = tid; i < 32u * 32u; i += 128u) {
-        const uint qr = i >> 5, d4 = i & 31u, r = qr >> 4, hi = qr & 15u;
-        float4 qv = (r < M) ? (mg_load_bf16x4(q + (ulong(r0 + r) * MG_HEADS + (h0 + hi)) * MG_HEAD_DIM + (d4 << 2)) * qscale) : float4(0.0f);
-        *reinterpret_cast<threadgroup uint2*>(smQ + qr * 128u + (d4 << 2)) = mg_pack_bf16x4(qv);
-    }
-    if (tid < 32u) { row_m[tid] = -INFINITY; row_l[tid] = 0.0f; row_alpha[tid] = 1.0f; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    auto tQ = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>(smQ, dextents<int32_t, 2>(128, 32));
-    auto tP = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>(smP, dextents<int32_t, 2>(64, 32));
-    auto tS = tensor<threadgroup float,  dextents<int32_t, 2>, tensor_inline>(smS, dextents<int32_t, 2>(64, 32));
-    const int k_cap = int(a.kv_stride);
-    auto tK = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(k_cache + kvh * MG_HEAD_DIM, dextents<int32_t, 2>(128, k_cap), array<int32_t, 2>{1, int32_t(MG_KV_HEADS * MG_HEAD_DIM)});
-    auto tV = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(v_cache + kvh * MG_HEAD_DIM, dextents<int32_t, 2>(128, k_cap), array<int32_t, 2>{1, int32_t(MG_KV_HEADS * MG_HEAD_DIM)});
-
-    constexpr auto dQK = matmul2d_descriptor(32, 64, 128, false, true,  false, matmul2d_descriptor::mode::multiply);
-    constexpr auto dPV = matmul2d_descriptor(32, 128, 64, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
-    matmul2d<dQK, execution_simdgroups<4>> opQK;
-    matmul2d<dPV, execution_simdgroups<4>> opPV;
-
-    auto sP0 = tP.slice<64, 32>(0, 0);
-    auto sV0 = tV.slice<128, 64>(0, 0);
-    auto accO = opPV.get_destination_cooperative_tensor<decltype(sP0), decltype(sV0), float>();
+    constexpr auto dO = matmul2d_descriptor(16, 128, 32, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<dO, execution_simdgroup> opO;
+    auto O = opO.get_destination_cooperative_tensor<
+        tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>,
+        tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>, float>();
     #pragma clang loop unroll(full)
-    for (int i = 0; i < accO.get_capacity(); ++i) if (accO.is_valid_element(i)) accO[i] = 0.0f;
+    for (ushort i = 0u; i < 64u; ++i) O[i] = 0.0f;
 
-    const uint qr = tid >> 2, sub = tid & 3u, r_me = qr >> 4;
-    const uint q_pos_me = a.start_pos + r0 + r_me;
+    float m0 = -INFINITY, m1 = -INFINITY;
+    float l0 = 0.0f, l1 = 0.0f;
+    const uint fm = ((lane & 6u) >> 1) + ((lane & 16u) >> 2);
+    const uint fn = ((lane & 1u) << 2) + (lane & 8u);
 
-    for (uint kb = 0u; kb < k_end_all; kb += 64u) {
-        const uint klen = min(64u, k_end_all - kb);
-        if (tid < 64u) {
-            s_ks[tid] = (tid < klen) ? float(k_scale[ulong(kb + tid) * MG_KV_HEADS + kvh]) : 0.0f;
-        } else {
-            const uint j = tid - 64u;
-            s_vs[j] = (j < klen) ? float(v_scale[ulong(kb + j) * MG_KV_HEADS + kvh]) : 0.0f;
-        }
-
-        auto sQ = tQ.slice<128, 32>(0, 0);
-        auto sK = tK.slice<128, 64>(0, int(kb));
-        auto sS = tS.slice<64, 32>(0, 0);
-        opQK.run(sQ, sK, sS);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        {
-            float vals[16];
-            float bm = -INFINITY;
-            const uint j0 = sub * 16u;
-            const bool interior = (r_me < M && (kb + 63u) <= q_pos_me);
-            if (interior) {
-                #pragma clang loop unroll(full)
-                for (uint k = 0u; k < 16u; ++k) {
-                    const float sc = smS[qr * 64u + j0 + k] * s_ks[j0 + k];
-                    vals[k] = sc;
-                    bm = max(bm, sc);
-                }
-            } else {
-                #pragma clang loop unroll(full)
-                for (uint k = 0u; k < 16u; ++k) {
-                    const uint j = j0 + k;
-                    float sc = (j < klen && r_me < M && (kb + j) <= q_pos_me) ? (smS[qr * 64u + j] * s_ks[j]) : -INFINITY;
-                    vals[k] = sc;
-                    bm = max(bm, sc);
-                }
-            }
-            bm = max(bm, simd_shuffle_xor(bm, 1));
-            bm = max(bm, simd_shuffle_xor(bm, 2));
-
-            const float m_old = row_m[qr];
-            const float m_new = max(m_old, bm);
-            const float alpha = (m_old == -INFINITY) ? 0.0f : fast::exp2(m_old - m_new);
-            float bl = 0.0f;
-            #pragma clang loop unroll(full)
-            for (uint k = 0u; k < 16u; ++k) {
-                const float p = (vals[k] > -1e30f) ? fast::exp2(vals[k] - m_new) : 0.0f;
-                smP[qr * 64u + j0 + k] = bfloat(p * s_vs[j0 + k]);
-                bl += p;
-            }
-            bl += simd_shuffle_xor(bl, 1);
-            bl += simd_shuffle_xor(bl, 2);
-            if (sub == 0u) { row_m[qr] = m_new; row_l[qr] = row_l[qr] * alpha + bl; row_alpha[qr] = alpha; }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        #pragma clang loop unroll(full)
-        for (int i = 0; i < accO.get_capacity(); ++i) {
-            if (accO.is_valid_element(i)) { auto idx = accO.get_multidimensional_index(i); accO[i] *= row_alpha[idx[1]]; }
-        }
-        auto sP = tP.slice<64, 32>(0, 0);
-        auto sV = tV.slice<128, 64>(0, int(kb));
-        opPV.run(sP, sV, accO);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint kb = 0u; kb < k_end_r; kb += 32u) {
+        const uint avail = min(32u, k_end_r - kb);
+        const float ks_lane = (lane < avail) ? (float(k_scale[ulong(kb + lane) * MG_KV_HEADS + kvh]) * a.sm_scale) : 0.0f;
+        const float vs_lane = (lane < avail) ? float(v_scale[ulong(kb + lane) * MG_KV_HEADS + kvh]) : 0.0f;
+        tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tK(
+            k_base + ulong(kb) * ulong(step_stride),
+            dextents<int32_t, 2>(128, int(avail)), array<int32_t, 2>({1, step_stride}));
+        tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tV(
+            v_base + ulong(kb) * ulong(step_stride),
+            dextents<int32_t, 2>(128, int(avail)), array<int32_t, 2>({1, step_stride}));
+        mg_ft_i8_tile(tQ, tK, tV, O, ks_lane, vs_lane, fn, avail, 0u, (avail == 32u), false, m0, m1, l0, l1);
     }
 
+    const float inv_l0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
+    const float inv_l1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
     #pragma clang loop unroll(full)
-    for (int i = 0; i < accO.get_capacity(); ++i) {
-        if (accO.is_valid_element(i)) {
-            auto idx = accO.get_multidimensional_index(i);
-            const uint d = uint(idx[0]), qr_i = uint(idx[1]), r = qr_i >> 4, hi = qr_i & 15u;
-            if (r < M) {
-                const float inv_l = (row_l[qr_i] > 0.0f) ? (1.0f / row_l[qr_i]) : 0.0f;
-                const ulong off = (ulong(r0 + r) * MG_HEADS + (h0 + hi)) * MG_HEAD_DIM + d;
-                const float gv = float(gate[off]);
-                const float sg = 1.0f / (1.0f + precise::exp(-gv));
-                out[off] = bfloat((accO[i] * inv_l) * sg);
-            }
-        }
+    for (uint qi = 0u; qi < 16u; ++qi) {
+        const uint h = kvh * 16u + fm + ((qi & 1u) << 3);
+        const uint d = ((qi >> 1) << 4) + fn;
+        const float inv_l = (qi & 1u) ? inv_l1 : inv_l0;
+        const ulong off = (ulong(r) * MG_HEADS + h) * MG_HEAD_DIM + d;
+        const float4 g4 = mg_load_bf16x4(gate + off);
+        const float4 sg4 = 1.0f / (1.0f + precise::exp(-g4));
+        const float4 y4 = float4(O[4u * qi + 0u], O[4u * qi + 1u], O[4u * qi + 2u], O[4u * qi + 3u]) * (inv_l * sg4);
+        *reinterpret_cast<device uint2*>(out + off) = mg_pack_bf16x4(y4);
     }
 }
 #endif
@@ -1258,7 +1114,7 @@ void mg_attn_gqa16_fused_i8(
     const uint q_pos = a.is_tree ? (a.start_pos + (tree_gpu ? tree_buf->depth[r] : a.tree_depth[r])) : (a.start_pos + r);
     const bool is_sliding = (a.ring_mask != 0u);
     const uint k_min = (is_sliding && (q_pos + 1u) > a.window) ? (q_pos + 1u - a.window) : 0u;
-    const uint r_mask = a.is_tree ? (tree_gpu ? tree_buf->anc_mask[r] : a.tree_mask[r]) : 0xffffffffu;
+    const ulong r_mask = a.is_tree ? (tree_gpu ? tree_buf->anc_mask[r] : ulong(a.tree_mask[r])) : ~0ul;
 
     const ulong qoff0 = (ulong(r) * MG_HEADS + h0) * MG_HEAD_DIM + (lane << 2);
     const ulong qoff1 = (ulong(r) * MG_HEADS + h1) * MG_HEAD_DIM + (lane << 2);
@@ -1300,7 +1156,7 @@ void mg_attn_gqa16_fused_i8(
 
     if (a.is_tree) {
         for (uint tr = 0u; tr < a.rows; ++tr) {
-            if (((r_mask >> tr) & 1u) == 0u) continue;
+            if (((r_mask >> tr) & 1ul) == 0ul) continue;
             const uint t_pos = a.start_pos + (tree_gpu ? tree_buf->depth[tr] : a.tree_depth[tr]);
             if (((t_pos >> 4) & 3u) != sg) continue;
             const uint kp = a.start_pos + tr;
@@ -1410,7 +1266,7 @@ void mg_attn_gqa16_fused_i8_kv8(
     const uint kvh = pair >> 3;
     const bool tree_gpu = ((a.is_tree & 2u) != 0u);
     const uint q_pos = a.is_tree ? (a.start_pos + (tree_gpu ? tree_buf->depth[r] : a.tree_depth[r])) : (a.start_pos + r);
-    const uint r_mask = a.is_tree ? (tree_gpu ? tree_buf->anc_mask[r] : a.tree_mask[r]) : 0xffffffffu;
+    const ulong r_mask = a.is_tree ? (tree_gpu ? tree_buf->anc_mask[r] : ulong(a.tree_mask[r])) : ~0ul;
 
     const ulong qoff0 = (ulong(r) * MG_HEADS + h0) * MG_HEAD_DIM + (lane << 2);
     const ulong qoff1 = (ulong(r) * MG_HEADS + h1) * MG_HEAD_DIM + (lane << 2);
@@ -1449,7 +1305,7 @@ void mg_attn_gqa16_fused_i8_kv8(
 
     if (a.is_tree) {
         for (uint tr = 0u; tr < a.rows; ++tr) {
-            if (((r_mask >> tr) & 1u) == 0u) continue;
+            if (((r_mask >> tr) & 1ul) == 0ul) continue;
             const uint t_pos = a.start_pos + (tree_gpu ? tree_buf->depth[tr] : a.tree_depth[tr]);
             if (((t_pos >> 4) & 3u) != sg) continue;
             const uint kp = a.start_pos + tr;

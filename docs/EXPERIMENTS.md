@@ -210,6 +210,23 @@ All experiments were run on the same **Apple Mac Studio M5 Ultra** (`36` CPU cor
         - `57K`: **`222.2 tok/s`** (`51.93 ms/step`, Cold Prefill **`2,288 tok/s`**)
         - `113K`: **`196.8 tok/s`** (`58.61 ms/step`, Cold Prefill **`1,712 tok/s`**)
 
+20. **Wave 20 Findings (`v1.13.0` — `MGQ8` & `MGQ5-Ultra v2` Full-Stack Turbo: `3,926 tok/s` Warm 2K Prefill, `2,303 tok/s` Cold 112K Prefill `+34.5%`, `272.6 tok/s` `MGQ8` `C=1` Code, `+5.6%–+6.3%` Swarm Acceptance, `1,502 tok/s` `C=64` Plain Prose):**
+    - **Breakthrough 1 — `0 B SRAM` Reverse-Y Causal NAX Prefill Attention (`shaders/mg_attn.metal`) + `128×64 sg4` for `W8A8` (`MGQ8`):**
+      - Replaced the legacy `20 KB` `smQ/smS/smP` `32×64` prefill FlashAttention kernels (`mg_attn_nax_prefill_gated` & `_i8`) with `0 B` SRAM `execution_simdgroup` `16×32×128` (`R=4` rows/TG, zero inner-loop barriers, reusing `mg_ft_bf16_tile` & `mg_ft_i8_tile`) + reverse-Y longest-row-first causal scheduling (eliminating tail-wave load imbalance!).
+      - Cut 2K Prefill Attention GPU time **`50.5 ms → 34.0 ms` (`-32.7%`)** and enabled `128×64 sg4` for `is_i8` (`M ≥ 256, N ≥ 2048`):
+        - **`MGQ8` Warm 2K Prefill:** `3,749 → 3,925.6 tok/s` (`521.7 ms`, `+4.7%`)
+        - **`MGQ8` Cold 16K / 56K / 112K Prefill:** `2,895 / 2,288 / 1,712` → **`3,208.3 / 2,855.5 / 2,303.2 tok/s`** (**`+10.8% / +24.8% / +34.5%`!**)
+        - **`MGQ5-Ultra v2` Warm 2K / Cold 16K / 56K / 112K Prefill:** `3,631 / 2,871 / 2,249 / 1,687` → **`3,719.1 / 3,193.0 / 2,805.2 / 2,260.2 tok/s`** (**`+34.0%` @ 112K!**)
+    - **Breakthrough 2 — Threadgroup Scale-Cached Split-K NAX (`s_sr[BN], s_ar[BM]`, `relaxed=true` exact `int32` MACs) + Direct BF16 MLP Gate/Up & `lm_head_draft` + Single-Dispatch Batched `mg_df_topk_p1_bf16`:**
+      - Added `threadgroup float s_sr[BN], s_ar[BM]` caching + `bfloat` direct store (`sk=1`) for `MLP Gate+Up` (`-266 MB` DRAM/step on `C=1`, routed straight into `mg_swiglu_bf16_i8_h512`) and `lm_head_draft` (`-414 MB` DRAM/step on `C=32`!), replaced `32×` per-slot `topk_p1`/`topk_p2` dispatches with single-dispatch batched kernels + `commandBufferWithUnretainedReferences`, and added automatic `~3 ms` GPU `W8→W4` `lm_head_draft` quantization (`mg_quant_w8_to_w4_h512`) fallback.
+      - Cut `C=1` Verify GPU (`39.49 → 38.80 ms`), `C=1` Draft+Ctx GPU (`4.00 → 3.78 ms`), and pushed `C=64` Plain Prose to **`1,258–1,289 tok/s` (`MGQ8`)** and **`1,501.5 tok/s` (`MGQ5-Ultra v2`)**.
+    - **Breakthrough 3 — Zero-Phase-1 Parallel Best-First Tree Builder & Calibrated `branch_inv_t` (`shaders/mg_dflash2.metal`):**
+      - In `always_wide` mode, replaced the redundant 15 serial Phase-1 DRAM rounds with a 1-step parallel `e_chain` estimate from `uv[0..14]` + 256-thread parallel `simd_max` frontier argmax in Phase 2, and swept `branch_inv_t` empirically across Prose, Chat+Code, Pure Code, and Batch Swarm (`C=1` 32-node optimal: `0.55 / 0.80`; Batch `C=4..32` 16-node optimal: `1.10`, winning **`+5.6%` Prose** and **`+6.3%` Code** in `C=16` Swarm!).
+      - Boosted **`MGQ8` `C=1` Pure Code (`258.7 → 272.6 tok/s`, `accept=11.97`)** and **Chat+C17 Code (`127.2 → 135.5 tok/s`, `+6.5%`)**.
+    - **Negative Result Documented — 64-Node Speculative Tree (`MG_WIDE32=3`, 64-bit `ulong anc_mask`):**
+      - Implemented full 64-node tree support (`ulong anc_mask[64]` + 32-key NAX attention suffix tiling) and verified exact parity. On `MGQ8`, `M=64` added `+3.14 ms` Verify GPU + `+0.54 ms` tree build (`+8.4%` step cost) while only lifting acceptance `+4.5%` (`3.75 → 3.92` Prose, `7.98 → 8.15` Code), so `32`-node (`MG_WIDE32=2`) remains the default optimum (`MG_WIDE32=3` retained as opt-in env flag).
+    - **Verification:** `5 / 5 PASS` quality gates + **`64/64`** exact parity across Greedy (`T=0`), Lossless Sampling (`T=0.8`), `C=8`, `C=32`, and `C=64` on BOTH **`MGQ8`** and **`MGQ5-Ultra v2`**, with 0 compiler warnings.
+
 ---
 
 ## Future Directions (`v2.0+`)

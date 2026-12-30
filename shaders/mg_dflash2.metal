@@ -1108,6 +1108,72 @@ void mg_df_topk_p1(
     }
 }
 
+// 7b. Wave 20: Single-Dispatch Batched BF16 Top-16 Pass 1 (2x less DRAM than FP32: -414 MB on C=32!)
+//     Handles both C=1 (stride_rows=0 -> contiguous rows 0..14) and batched K slots (stride_rows=1 -> row s*16+(r+1))!
+//     Grid: (chunks=64, K*15, 1), TG: (256, 1, 1)
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void mg_df_topk_p1_bf16(
+    device const bfloat* logits [[buffer(0)]],
+    device float* p1_v [[buffer(1)]],
+    device uint* p1_i [[buffer(2)]],
+    constant DfTopkArgs& a [[buffer(3)]], // rows = K*15, chunks = 64 | (batched_skip_row0 << 16)
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float sg_v[8];
+    threadgroup uint sg_i[8];
+    threadgroup uint win_i;
+    const uint nchunks = a.chunks & 0xFFFFu;
+    const bool skip_r0 = ((a.chunks >> 16) != 0u);
+    const uint ch = tg.x;
+    const uint r = tg.y;
+    if (ch >= nchunks || r >= a.rows) return;
+
+    const uint src_r = skip_r0 ? ((r / 15u) * 16u + (r % 15u) + 1u) : r;
+    const uint chunk_sz = (a.vocab + nchunks - 1u) / nchunks;
+    const uint v_lo = ch * chunk_sz;
+    const uint v_hi = min(v_lo + chunk_sz, a.vocab);
+    device const bfloat* row = logits + ulong(src_r) * a.vocab;
+
+    float lv[16];
+    uint li[16];
+    uint cnt = 0u;
+    for (uint v = v_lo + tid; v < v_hi && cnt < 16u; v += 256u) {
+        lv[cnt] = float(row[v]);
+        li[cnt] = v;
+        cnt++;
+    }
+
+    const ulong out_base = (ulong(r) * nchunks + ch) * DF_TOPK_K;
+    for (uint m = 0u; m < DF_TOPK_K; ++m) {
+        float bv = -INFINITY;
+        uint bi = 0xffffffffu;
+        uint bp = 0u;
+        for (uint c = 0u; c < cnt; ++c) {
+            if (lv[c] > bv || (lv[c] == bv && li[c] < bi)) { bv = lv[c]; bi = li[c]; bp = c; }
+        }
+        const float sm = simd_max(bv);
+        const uint si = simd_min(bv == sm ? bi : 0xffffffffu);
+        if (lane == 0u) { sg_v[sg] = sm; sg_i[sg] = si; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            const float v = (lane < 8u) ? sg_v[lane] : -INFINITY;
+            const uint id = (lane < 8u) ? sg_i[lane] : 0xffffffffu;
+            const float gm = simd_max(v);
+            const uint gi = simd_min(v == gm ? id : 0xffffffffu);
+            if (lane == 0u) {
+                win_i = gi;
+                p1_v[out_base + m] = gm;
+                p1_i[out_base + m] = gi;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (cnt > 0u && bi == win_i) lv[bp] = -INFINITY;
+    }
+}
+
 // 8. Merge Chunk Top-16 -> Exact Row Top-16 (Grid: (rows=15, 1, 1), TG: (256, 1, 1))
 [[kernel, max_total_threads_per_threadgroup(256)]]
 void mg_df_topk_p2(
@@ -1313,9 +1379,12 @@ void mg_df_tree_build(
 {
     constexpr uint K_BR = 8u;
     const uint raw_mn = a.max_nodes & 0xFFFFu;
-    const bool always_wide32 = ((raw_mn & 0x100u) != 0u);
-    const uint max_n = ((raw_mn & 0xFFu) == 32u) ? 32u : 16u;
+    const bool always_wide = ((raw_mn & 0x100u) != 0u);
+    const uint mn_val = raw_mn & 0xFFu;
+    const uint max_n = (mn_val == 64u) ? 64u : ((mn_val == 32u) ? 32u : 16u);
     const float sample_t = float(a.max_nodes >> 16) * 0.01f;
+    const uint n_slots = a.slots & 0xFFu;
+    const float ovr_inv_t = float((a.slots >> 8) & 0xFFu) * 0.01f;
 
     threadgroup float ah_tg[256];
     threadgroup float scores[16];
@@ -1330,17 +1399,17 @@ void mg_df_tree_build(
     threadgroup uint  use_branch_tree;
     threadgroup float branch_inv_t;
 
-    threadgroup uint  t_tok[32];
-    threadgroup uint  t_par[32];
-    threadgroup uint  t_dep[32];
-    threadgroup uint  t_mask[32];
-    threadgroup float t_logp[32];
-    threadgroup float f_lp[31 * K_BR];
-    threadgroup uint  f_id[31 * K_BR];
-    threadgroup uint  cur_node;
-    threadgroup uint  cur_slot;
-    threadgroup uint  cur_tok;
-    threadgroup float cur_base_lp;
+    threadgroup uint   t_tok[64];
+    threadgroup uint   t_par[64];
+    threadgroup uint   t_dep[64];
+    threadgroup ulong  t_mask[64];
+    threadgroup float  t_logp[64];
+    threadgroup float  f_lp[63 * K_BR];
+    threadgroup uint   f_id[63 * K_BR];
+    threadgroup uint   cur_node;
+    threadgroup uint   cur_slot;
+    threadgroup uint   cur_tok;
+    threadgroup float  cur_base_lp;
 
     if (tid == 0u) {
         g_prev = a.anchor_tok;
@@ -1350,8 +1419,39 @@ void mg_df_tree_build(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    // Wave 20: In always_wide mode (C=1 32/64-node tree), skip the 15 serial Phase-1 DRAM rounds completely!
+    // Estimate e_chain in 1 parallel step from uv[0..14][0..15] (0 serial gathers -> -0.25 ms/step!)
+    if (always_wide) {
+        if (tid < n_slots) {
+            const ulong ro = ulong(tid) * DF_TOPK_K;
+            float mx = -INFINITY;
+            for (uint c = 0u; c < 16u; ++c) mx = max(mx, uv[ro + c]);
+            float se = 0.0f;
+            for (uint c = 0u; c < 16u; ++c) se += (uv[ro + c] > -1e20f) ? precise::exp(uv[ro + c] - mx) : 0.0f;
+            c_p1[tid] = precise::exp(uv[ro] - mx) / max(se, 1e-12f);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float e_chain = 0.0f, cum = 1.0f;
+            for (uint e = 0u; e < n_slots; ++e) { cum *= c_p1[e]; e_chain += cum; }
+            n_out = max_n;
+            use_branch_tree = 1u;
+            if (ovr_inv_t > 0.0f) {
+                branch_inv_t = ovr_inv_t;
+            } else if (sample_t > 0.0f) {
+                branch_inv_t = 1.0f / max(sample_t, 0.5f);
+            } else if (max_n <= 16u) {
+                branch_inv_t = 1.10f;
+            } else if (e_chain >= 3.0f) {
+                branch_inv_t = 0.80f;
+            } else {
+                branch_inv_t = 0.55f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else {
     // Phase 1: Evaluate greedy chain (e = 0..14) at natural T=1.0 to classify code vs prose
-    for (uint e = 0u; e < a.slots; ++e) {
+    for (uint e = 0u; e < n_slots; ++e) {
         ah_tg[tid] = float(bfloat(float(pred_cb[ulong(g_prev) * 256u + tid]) * float(sg_h[ulong(e) * 256u + tid])));
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1395,30 +1495,17 @@ void mg_df_tree_build(
     if (tid == 0u) {
         float e_chain = 0.0f;
         float cum = 1.0f;
-        for (uint e = 0u; e < a.slots; ++e) {
+        for (uint e = 0u; e < n_slots; ++e) {
             cum *= c_p1[e];
             e_chain += cum;
         }
-        if (always_wide32) {
-            // Always-On 32-Node Best-First Tree (Zero-Bubble GPU-Pipelined! Ideal for W8A8/MGQ8 where M=32 is nearly free!)
-            n_out = 32u;
-            use_branch_tree = 1u;
-            if (sample_t > 0.0f) {
-                branch_inv_t = 1.0f / max(sample_t, 0.5f);
-            } else if (e_chain >= 6.0f) {
-                branch_inv_t = 1.0f;
-            } else if (e_chain >= 3.5f) {
-                branch_inv_t = 0.85f;
-            } else {
-                branch_inv_t = 0.60f;
-            }
-        } else if (sample_t > 0.0f) {
+        if (sample_t > 0.0f) {
             // Exact sampling mode: build optimal Best-First branching tree matched to sampling temperature T!
             // Keep greedy chain only when near-deterministic (e_chain >= 10.0)
             if (e_chain >= 10.0f) {
-                t_tok[0] = a.anchor_tok; t_par[0] = 0xffffffffu; t_dep[0] = 0u; t_mask[0] = 1u;
+                t_tok[0] = a.anchor_tok; t_par[0] = 0xffffffffu; t_dep[0] = 0u; t_mask[0] = 1ul;
                 for (uint k = 1u; k < 16u; ++k) {
-                    t_tok[k] = c_tok[k - 1u]; t_par[k] = k - 1u; t_dep[k] = k; t_mask[k] = (1u << (k + 1u)) - 1u;
+                    t_tok[k] = c_tok[k - 1u]; t_par[k] = k - 1u; t_dep[k] = k; t_mask[k] = (1ul << (k + 1u)) - 1ul;
                 }
                 n_out = 16u;
                 use_branch_tree = 0u;
@@ -1429,23 +1516,23 @@ void mg_df_tree_build(
             }
         } else if (e_chain >= 6.0f) {
             // Tier 1: High-confidence code -> full depth-15 greedy chain
-            t_tok[0] = a.anchor_tok; t_par[0] = 0xffffffffu; t_dep[0] = 0u; t_mask[0] = 1u;
+            t_tok[0] = a.anchor_tok; t_par[0] = 0xffffffffu; t_dep[0] = 0u; t_mask[0] = 1ul;
             for (uint k = 1u; k < 16u; ++k) {
                 t_tok[k] = c_tok[k - 1u];
                 t_par[k] = k - 1u;
                 t_dep[k] = k;
-                t_mask[k] = (1u << (k + 1u)) - 1u;
+                t_mask[k] = (1ul << (k + 1u)) - 1ul;
             }
             n_out = 16u;
             use_branch_tree = 0u;
         } else if (e_chain >= 4.2f) {
             // Tier 2: Medium-confidence reasoning+code -> depth-13 backbone + 2 top alt branches
-            t_tok[0] = a.anchor_tok; t_par[0] = 0xffffffffu; t_dep[0] = 0u; t_mask[0] = 1u;
+            t_tok[0] = a.anchor_tok; t_par[0] = 0xffffffffu; t_dep[0] = 0u; t_mask[0] = 1ul;
             for (uint k = 1u; k <= 13u; ++k) {
                 t_tok[k] = c_tok[k - 1u];
                 t_par[k] = k - 1u;
                 t_dep[k] = k;
-                t_mask[k] = (1u << (k + 1u)) - 1u;
+                t_mask[k] = (1ul << (k + 1u)) - 1ul;
             }
             float best1 = -1.0f, best2 = -1.0f;
             uint pos1 = 0u, pos2 = 1u;
@@ -1456,8 +1543,8 @@ void mg_df_tree_build(
                 else if (val > best2) { best2 = val; pos2 = e; }
                 pre *= c_p1[e];
             }
-            t_tok[14] = c_alt[pos1]; t_par[14] = pos1; t_dep[14] = pos1 + 1u; t_mask[14] = t_mask[pos1] | (1u << 14u);
-            t_tok[15] = c_alt[pos2]; t_par[15] = pos2; t_dep[15] = pos2 + 1u; t_mask[15] = t_mask[pos2] | (1u << 15u);
+            t_tok[14] = c_alt[pos1]; t_par[14] = pos1; t_dep[14] = pos1 + 1u; t_mask[14] = t_mask[pos1] | (1ul << 14u);
+            t_tok[15] = c_alt[pos2]; t_par[15] = pos2; t_dep[15] = pos2 + 1u; t_mask[15] = t_mask[pos2] | (1ul << 15u);
             n_out = 16u;
             use_branch_tree = 0u;
         } else {
@@ -1468,19 +1555,20 @@ void mg_df_tree_build(
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
 
     if (use_branch_tree != 0u) {
         const float inv_t = branch_inv_t;
         const uint lim_f = (n_out - 1u) * K_BR;
-        if (tid < lim_f) {
-            f_lp[tid] = -INFINITY;
-            f_id[tid] = 0u;
+        for (uint i = tid; i < lim_f; i += 256u) {
+            f_lp[i] = -INFINITY;
+            f_id[i] = 0u;
         }
         if (tid == 0u) {
             t_tok[0] = a.anchor_tok;
             t_par[0] = 0xffffffffu;
             t_dep[0] = 0u;
-            t_mask[0] = 1u;
+            t_mask[0] = 1ul;
             t_logp[0] = 0.0f;
             cur_node = 0u;
             cur_slot = 0u;
@@ -1489,35 +1577,45 @@ void mg_df_tree_build(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
+        threadgroup float sg_best_lp[8];
+        threadgroup uint  sg_best_idx[8];
         for (uint step = 0u; step < n_out; ++step) {
             if (step > 0u) {
-                if (tid == 0u) {
-                    float best_lp = -INFINITY;
-                    uint best_idx = 0u;
-                    const uint lim = min(step * K_BR, lim_f);
-                    for (uint i = 0u; i < lim; ++i) {
-                        if (f_lp[i] > best_lp) {
-                            best_lp = f_lp[i];
-                            best_idx = i;
-                        }
+                const uint lim = min(step * K_BR, lim_f);
+                float lv = -INFINITY;
+                uint  li = 0xffffffffu;
+                for (uint i = tid; i < lim; i += 256u) {
+                    const float v = f_lp[i];
+                    if (v > lv) { lv = v; li = i; }
+                }
+                const float sm = simd_max(lv);
+                const uint  si = simd_min((lv == sm) ? li : 0xffffffffu);
+                if (lane == 0u) { sg_best_lp[sg] = sm; sg_best_idx[sg] = si; }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sg == 0u) {
+                    const float v = (lane < 8u) ? sg_best_lp[lane] : -INFINITY;
+                    const uint  id = (lane < 8u) ? sg_best_idx[lane] : 0xffffffffu;
+                    const float gm = simd_max(v);
+                    const uint  gi = simd_min((v == gm) ? id : 0xffffffffu);
+                    if (lane == 0u) {
+                        const uint p = gi / K_BR;
+                        const uint tok = f_id[gi];
+                        f_lp[gi] = -INFINITY;
+
+                        t_tok[step]  = tok;
+                        t_par[step]  = p;
+                        t_dep[step]  = t_dep[p] + 1u;
+                        t_mask[step] = t_mask[p] | (1ul << step);
+                        t_logp[step] = gm;
+
+                        cur_node    = step;
+                        cur_slot    = t_dep[step];
+                        cur_tok     = tok;
+                        cur_base_lp = gm;
                     }
-                    const uint p = best_idx / K_BR;
-                    const uint tok = f_id[best_idx];
-                    f_lp[best_idx] = -INFINITY;
-
-                    t_tok[step]  = tok;
-                    t_par[step]  = p;
-                    t_dep[step]  = t_dep[p] + 1u;
-                    t_mask[step] = t_mask[p] | (1u << step);
-                    t_logp[step] = best_lp;
-
-                    cur_node    = step;
-                    cur_slot    = t_dep[step];
-                    cur_tok     = tok;
-                    cur_base_lp = best_lp;
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (step == (n_out - 1u) || cur_slot >= a.slots) continue;
+                if (step == (n_out - 1u) || cur_slot >= n_slots) continue;
             }
 
             const uint e = cur_slot;
