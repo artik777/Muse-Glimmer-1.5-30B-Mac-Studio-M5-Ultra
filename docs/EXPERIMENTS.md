@@ -139,9 +139,22 @@ All experiments were run on the same **Apple Mac Studio M5 Ultra** (`36` CPU cor
       - *Linear-Layout Register-Only Softmax FA3 (`execution_simdgroup`, `accO[128]+sTile[64]+pTile[64]`):* Spilled `~224` registers/thread (`3.11 ms/L` vs `0.789 ms/L` for cooperative `execution_simdgroups<4>` `Direct 32×64 sg4`). Rejected.
       - *`relaxed_precision = true` on `W4A8_G256 64×64 sg8` (`M=512`):* Regressed severely (`37.86 TFLOPS` vs `95.86 TFLOPS`). Kept `relaxed_precision = false`.
 
+15. **Wave 15 Findings (`v1.8.0` — `209.1 TFLOPS` Block-512 RHT Per-Channel NAX, `3,071 tok/s` Prefill, `1,453 tok/s` `C=8`, `99.93%` `MGQ8` & `97.42%` `MGQ4v4-GPTQ`):**
+    - **Silicon Breakthrough — Zero-Inner-Loop Per-Channel `dynamic_extent` NAX (`209.1 TFLOPS`, `2.02×` vs `v1.7.0` `G256`!):**
+      - Eliminating inner-loop group dequantization via in-register **Block-512 Randomized Fast Walsh-Hadamard Transform (`mg_rht512_reg`)** + Per-Row `int8_t` activations (`A8`) + Per-Channel FP32 weight scales (`W_sc[N]`) unlocked **`209.1 TFLOPS`** (`2.603 ms` on `M=2048, 19968×6656`), lifting 28B dense cold prefill from `1,713 tok/s` → **`3,071.1 tok/s`** (`+79.3%`!), `C=4` Code from `806 → 1,261.7 tok/s` (`40.42 ms/step`), and `C=8` Code from `832 → 1,453.4 tok/s` (`70.17 ms/step`)!
+    - **Exact FP64 QuantMark KL Fidelity Discovery (`32` Held-Out Prompts across 10 Domains vs Blackfrost BF16):**
+      - **`MGQ8` (`27.84 GiB`, pure `W8A8` RHT-512):** **`KL = 0.00070` → `99.93%` Fidelity (`32/32` Top-1, `32/32` Top-5)** — proving `RHT-512 + A8` activations are `99.93%` lossless while running `8K` Prefill at **`3,048.8 tok/s`**, `C=1` Code at **`303.33 tok/s`**, `C=4` Code at **`1,047.66 tok/s`** (`54.08 ms/step`), and `C=8` Code at **`1,220.64 tok/s`** (`92.84 ms/step`, sub-100ms at 8-bit!).
+      - **`MGQ4v4-GPTQ` (`16.20 GiB`, Apple AMX Block-128 Hessian GPTQ + RHT-512 via `tools/quantize_gptq.mm`):** Slashed 4-bit KL divergence **`2.16×`** vs uncalibrated `MGQ4v4` RTN (`0.05646 → 0.02611`), jumping from `94.51%` (`29/32` Top-1) to **`97.42%` Fidelity (`32/32` Top-1, `32/32` Top-5)** — surpassing `MGQ4v2 G128` (`96.06%`), `MGQ4v3 G256` (`95.35%`), and FITQ2 (`95.0%` @ ~16 GiB) at zero inference speed cost!
+      - **`MGQ4-HQ` (`20.97 GiB`, mixed W4/W8 RHT-512):** **`KL = 0.01427` → `98.58%` Fidelity** (`31/32` Top-1), `3,047.9 tok/s` 8K Prefill.
+    - **Critical Parity & Concurrency Bug Catches Fixed Permanently in Wave 15:**
+      1. *Threadgroup array reuse in `H512` norm kernels (`part[16]` shared between `ss` and `am`):* Split into dedicated `part_ss`/`part_u`/`part_h`/`part_am` arrays, eliminating subtle `C=4` divergence.
+      2. *Short-context `M=1` vs `M=16` parity (`29/64` → `64/64`):* Added `a.splits == 0u` BF16 output mode to logical-position-aligned `mg_attn_gqa16_fused_i8` / `_kv8` + `#pragma clang fp contract(off)` on `M=1` `H512` GEMVs → **`64 / 64` exact parity** on BOTH greedy and `T=0.8` sampling across `MGQ4v4-GPTQ` and `MGQ8`!
+      3. *64-row NAX tile padding in `encode_df_context_update` & `encode_df_context_update_batch` (`l_kv_bytes`):* Unpadded `stride_rows = tot` caused `64×64` NAX writes to overwrite neighboring drafter layers' K/V rows in `df_k_tmp`/`df_v_tmp` when `tot % 64 != 0`. Padding `stride_rows = ((tot + 63) / 64) * 64` fixed `C=8` `MGQ8` accept rate **`4.39×`** (`1.70 → 7.00/slot`), lifted `C=8` Code to **`1,453.4 tok/s`** (`MGQ4v4-GPTQ`) & **`1,220.6 tok/s`** (`MGQ8`), and restored exact `64/64` per-slot parity across `C=4` and `C=8`!
+      4. *Negative Result — 8-Bit `assistant-MGQ8.bin` (`2.68 GiB`) vs 4-Bit `assistant-MGQ4v4.bin` (`1.44 GiB`):* On 512-token C17 code, `assistant-MGQ8` gave identical acceptance (`3.60` vs `3.62`) while adding `+1.69 ms` Draft GPU (`5.49` vs `3.80 ms`). Kept `assistant-MGQ4v4.bin` (`1.44 GiB`) as default drafter (while keeping full engine support for `assistant-MGQ8.bin`).
+
 ---
 
-## Future Directions (`v1.8+`)
+## Future Directions (`v1.9+`)
 
 - **Multi-Slot Prefix Tree (Radix KV Pool):** Persist multiple independent system-prompt / repository prefixes concurrently across agent sessions in `glimmer_server.py`.
 - **Full Vision Encoder (`ViT-G/14`) Metal 4 Port:** Enable native multimodal image/video inputs (`--image`) in `glimmer_metal` alongside text and DFlash-2.

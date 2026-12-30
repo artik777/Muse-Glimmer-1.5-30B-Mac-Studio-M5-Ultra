@@ -12,13 +12,21 @@ BIN = os.path.join(REPO_ROOT, "build", "glimmer_metal")
 SHADERS = os.path.join(REPO_ROOT, "shaders")
 
 def _default_pair():
-    v3_m = os.path.join(DEFAULT_MODEL_ROOT, "Muse-Glimmer-1.5-30B-DERISKED-MGQ4v3.bin")
-    v3_d = os.path.join(DEFAULT_MODEL_ROOT, "Muse-Glimmer-1.5-30B-assistant-MGQ4v3.bin")
-    if os.path.exists(v3_m) and os.path.exists(v3_d):
-        return v3_m, v3_d
+    candidates = [
+        ("Muse-Glimmer-1.5-30B-DERISKED-MGQ4v4-GPTQ.bin", "Muse-Glimmer-1.5-30B-assistant-MGQ4v4.bin"),
+        ("Muse-Glimmer-1.5-30B-DERISKED-MGQ8.bin",        "Muse-Glimmer-1.5-30B-assistant-MGQ4v4.bin"),
+        ("Muse-Glimmer-1.5-30B-DERISKED-MGQ4-HQ.bin",     "Muse-Glimmer-1.5-30B-assistant-MGQ4v4.bin"),
+        ("Muse-Glimmer-1.5-30B-DERISKED-MGQ4v3.bin",      "Muse-Glimmer-1.5-30B-assistant-MGQ4v3.bin"),
+        ("Muse-Glimmer-1.5-30B-DERISKED-MGQ4v2.bin",      "Muse-Glimmer-1.5-30B-assistant-MGQ4v2.bin"),
+    ]
+    for m_name, d_name in candidates:
+        mp = os.path.join(DEFAULT_MODEL_ROOT, m_name)
+        dp = os.path.join(DEFAULT_MODEL_ROOT, d_name)
+        if os.path.exists(mp) and os.path.exists(dp):
+            return mp, dp
     return (
-        os.path.join(DEFAULT_MODEL_ROOT, "Muse-Glimmer-1.5-30B-DERISKED-MGQ4v2.bin"),
-        os.path.join(DEFAULT_MODEL_ROOT, "Muse-Glimmer-1.5-30B-assistant-MGQ4v2.bin"),
+        os.path.join(DEFAULT_MODEL_ROOT, "Muse-Glimmer-1.5-30B-DERISKED-MGQ4v4-GPTQ.bin"),
+        os.path.join(DEFAULT_MODEL_ROOT, "Muse-Glimmer-1.5-30B-assistant-MGQ4v4.bin"),
     )
 
 def main():

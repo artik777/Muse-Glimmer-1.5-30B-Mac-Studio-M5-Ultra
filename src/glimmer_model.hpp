@@ -63,6 +63,16 @@ public:
     uint32_t forward_tokens(const std::vector<uint32_t>& tokens,
                             std::vector<float>* out_logits = nullptr);
 
+    // Layer-by-layer BF16 calibration activation collector (for Apple AMX Hessian GPTQ!)
+    void collect_bf16_layer_inputs(
+        const std::vector<std::vector<uint32_t>>& seqs,
+        const std::function<void(uint32_t layer,
+                                 const std::vector<uint16_t>& x_attn,
+                                 const std::vector<uint16_t>& x_o,
+                                 const std::vector<uint16_t>& x_mlp,
+                                 const std::vector<uint16_t>& x_down,
+                                 uint32_t tot_rows)>& on_layer);
+
     // Generate max_new_tokens starting from prompt_tokens.
     // - sample.temperature == 0: 100% lossless bit-exact greedy
     // - sample.temperature > 0:  100% mathematically exact lossless speculative tree sampling (exact target distribution!)

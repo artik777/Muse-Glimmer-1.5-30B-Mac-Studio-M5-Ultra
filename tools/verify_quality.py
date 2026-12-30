@@ -19,11 +19,18 @@ BIN = os.path.join(REPO, "build", "glimmer_metal")
 SHADERS = os.path.join(REPO, "shaders")
 MODELS = os.path.expanduser("~/models")
 BF16_DIR = os.path.join(MODELS, "Muse-Glimmer-1.5-30B-DERISKED")
-DEFAULT_MGQ = os.path.join(MODELS, "Muse-Glimmer-1.5-30B-DERISKED-MGQ4v3.bin")
-DEFAULT_DF  = os.path.join(MODELS, "Muse-Glimmer-1.5-30B-assistant-MGQ4v3.bin")
-if not os.path.exists(DEFAULT_MGQ):
-    DEFAULT_MGQ = os.path.join(MODELS, "Muse-Glimmer-1.5-30B-DERISKED-MGQ4v2.bin")
-    DEFAULT_DF  = os.path.join(MODELS, "Muse-Glimmer-1.5-30B-assistant-MGQ4v2.bin")
+DEFAULT_MGQ = os.path.join(MODELS, "Muse-Glimmer-1.5-30B-DERISKED-MGQ4v4-GPTQ.bin")
+DEFAULT_DF  = os.path.join(MODELS, "Muse-Glimmer-1.5-30B-assistant-MGQ4v4.bin")
+for _m, _d in [
+    ("Muse-Glimmer-1.5-30B-DERISKED-MGQ4v4-GPTQ.bin", "Muse-Glimmer-1.5-30B-assistant-MGQ4v4.bin"),
+    ("Muse-Glimmer-1.5-30B-DERISKED-MGQ8.bin",        "Muse-Glimmer-1.5-30B-assistant-MGQ4v4.bin"),
+    ("Muse-Glimmer-1.5-30B-DERISKED-MGQ4v3.bin",      "Muse-Glimmer-1.5-30B-assistant-MGQ4v3.bin"),
+    ("Muse-Glimmer-1.5-30B-DERISKED-MGQ4v2.bin",      "Muse-Glimmer-1.5-30B-assistant-MGQ4v2.bin"),
+]:
+    if os.path.exists(os.path.join(MODELS, _m)) and os.path.exists(os.path.join(MODELS, _d)):
+        DEFAULT_MGQ = os.path.join(MODELS, _m)
+        DEFAULT_DF  = os.path.join(MODELS, _d)
+        break
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--model", default=DEFAULT_MGQ)

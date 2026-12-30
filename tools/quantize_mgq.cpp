@@ -32,6 +32,126 @@ static inline uint16_t f32_to_f16(float x) {
     return u;
 }
 
+// Deterministic Rademacher ±1 sign bit for Block-512 Randomized Hadamard Transform (RHT-512).
+// Identical formula in shaders/mg_common.h (zero LUT memory, eliminates DC spike at index 0!).
+static inline bool rht512_neg(uint32_t idx) {
+    uint32_t h = (idx * 0x9E3779B1u) ^ (idx >> 3);
+    h ^= h >> 16;
+    return (h & 1u) != 0u;
+}
+
+static inline void rht512_inplace(float* x) {
+    for (uint32_t i = 0; i < 512u; ++i) {
+        if (rht512_neg(i)) x[i] = -x[i];
+    }
+    for (uint32_t len = 1u; len < 512u; len <<= 1) {
+        for (uint32_t i = 0; i < 512u; i += (len << 1)) {
+            for (uint32_t j = 0; j < len; ++j) {
+                float u = x[i + j];
+                float v = x[i + j + len];
+                x[i + j]       = u + v;
+                x[i + j + len] = u - v;
+            }
+        }
+    }
+    constexpr float inv_sqrt512 = 0.04419417382415922f; // 1 / sqrt(512)
+    for (uint32_t i = 0; i < 512u; ++i) x[i] *= inv_sqrt512;
+}
+
+// Quantize BF16 [N, K] -> MGQ_I4_H512 (Block-512 RHT + Per-Channel MSE-clipped int4b_format, 4.000 bpw!):
+//   dst_qs: [N, K/2] packed signed 4-bit [-8..+7]
+//   dst_sc: [N] float32 per-channel scales (zero subnormal loss, zero inner-loop scale loads!)
+static void quantize_i4_h512(const uint16_t* src, uint32_t N, uint32_t K,
+                             uint8_t* dst_qs, float* dst_sc, int nthreads)
+{
+    const uint32_t nblk = K / 512u;
+    static constexpr float kClips[9] = {1.00f, 0.96f, 0.92f, 0.88f, 0.84f, 0.80f, 0.76f, 0.72f, 0.68f};
+    std::atomic<uint32_t> next_row{0};
+    auto worker = [&]() {
+        std::vector<float> rot(K);
+        while (true) {
+            uint32_t r0 = next_row.fetch_add(16, std::memory_order_relaxed);
+            if (r0 >= N) break;
+            uint32_t r1 = std::min(r0 + 16u, N);
+            for (uint32_t r = r0; r < r1; ++r) {
+                const uint16_t* row = src + (size_t)r * K;
+                for (uint32_t i = 0; i < K; ++i) rot[i] = bf16_to_f32(row[i]);
+                for (uint32_t b = 0; b < nblk; ++b) rht512_inplace(rot.data() + (size_t)b * 512u);
+
+                float amax = 0.0f;
+                for (uint32_t i = 0; i < K; ++i) {
+                    float av = fabsf(rot[i]);
+                    if (av > amax) amax = av;
+                }
+                float best_scale = (amax > 1e-12f) ? (amax / 7.5f) : 0.0f;
+                if (amax > 1e-12f) {
+                    float best_err = 1e30f;
+                    for (float c : kClips) {
+                        float sc = (amax * c) / 7.5f;
+                        float inv = 1.0f / sc;
+                        float err = 0.0f;
+                        for (uint32_t i = 0; i < K; ++i) {
+                            int q = std::clamp((int)std::lrintf(rot[i] * inv), -8, 7);
+                            float d = rot[i] - q * sc;
+                            err += d * d;
+                        }
+                        if (err < best_err) { best_err = err; best_scale = sc; }
+                    }
+                }
+                dst_sc[r] = best_scale;
+                float inv_sc = (best_scale > 1e-12f) ? (1.0f / best_scale) : 0.0f;
+                uint8_t* out_q = dst_qs + (size_t)r * (K / 2);
+                for (uint32_t i = 0; i < K / 2; ++i) {
+                    int q0 = std::clamp((int)std::lrintf(rot[2 * i]     * inv_sc), -8, 7);
+                    int q1 = std::clamp((int)std::lrintf(rot[2 * i + 1] * inv_sc), -8, 7);
+                    out_q[i] = uint8_t((q0 & 0xF) | ((q1 & 0xF) << 4));
+                }
+            }
+        }
+    };
+    std::vector<std::thread> ths;
+    for (int t = 0; t < nthreads; ++t) ths.emplace_back(worker);
+    for (auto& t : ths) t.join();
+}
+
+// Quantize BF16 [N, K] -> MGQ_I8_H512 (Block-512 RHT + Per-Channel int8_t, 8.000 bpw!):
+static void quantize_i8_h512(const uint16_t* src, uint32_t N, uint32_t K,
+                             int8_t* dst_qs, float* dst_sc, int nthreads)
+{
+    const uint32_t nblk = K / 512u;
+    std::atomic<uint32_t> next_row{0};
+    auto worker = [&]() {
+        std::vector<float> rot(K);
+        while (true) {
+            uint32_t r0 = next_row.fetch_add(16, std::memory_order_relaxed);
+            if (r0 >= N) break;
+            uint32_t r1 = std::min(r0 + 16u, N);
+            for (uint32_t r = r0; r < r1; ++r) {
+                const uint16_t* row = src + (size_t)r * K;
+                for (uint32_t i = 0; i < K; ++i) rot[i] = bf16_to_f32(row[i]);
+                for (uint32_t b = 0; b < nblk; ++b) rht512_inplace(rot.data() + (size_t)b * 512u);
+
+                float amax = 0.0f;
+                for (uint32_t i = 0; i < K; ++i) {
+                    float av = fabsf(rot[i]);
+                    if (av > amax) amax = av;
+                }
+                float scale = (amax > 1e-12f) ? (amax / 127.0f) : 0.0f;
+                dst_sc[r] = scale;
+                float inv_sc = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
+                int8_t* out_q = dst_qs + (size_t)r * K;
+                for (uint32_t i = 0; i < K; ++i) {
+                    int q = (int)std::lrintf(rot[i] * inv_sc);
+                    out_q[i] = (int8_t)std::clamp(q, -127, 127);
+                }
+            }
+        }
+    };
+    std::vector<std::thread> ths;
+    for (int t = 0; t < nthreads; ++t) ths.emplace_back(worker);
+    for (auto& t : ths) t.join();
+}
+
 // Quantize BF16 [N, K] -> MGQ_I4_G128 or MGQ_I4_G256 (group_size = 128 or 256):
 //   dst_qs:   [N, K/2] packed signed 4-bit two's-complement [-8..+7] (metal::int4b_format)
 //   dst_sc_T: [K/GS, N] half scales (transposed [G, N] for coalesced zero-barrier NAX loads!)
@@ -213,24 +333,29 @@ struct PlanItem {
 
 int main(int argc, char** argv) {
     if (argc < 4) {
-        fprintf(stderr, "Usage: %s <target|assistant> <src_dir> <out.mgq4> [--g256]\n", argv[0]);
+        fprintf(stderr, "Usage: %s <target|assistant> <src_dir> <out.mgq4> [--g256|--h512|--h512-w8|--h512-hq]\n", argv[0]);
         return 1;
     }
     std::string mode = argv[1];
     std::string src_dir = argv[2];
     std::string out_path = argv[3];
-    bool use_g256 = (argc >= 5 && std::string(argv[4]) == "--g256");
-    bool use_hybrid_g256 = (argc >= 5 && std::string(argv[4]) == "--hybrid-g256");
+    std::string flag = (argc >= 5) ? std::string(argv[4]) : "";
+    bool use_g256 = (flag == "--g256");
+    bool use_hybrid_g256 = (flag == "--hybrid-g256");
+    bool use_h512 = (flag == "--h512" || flag == "--h512-w8" || flag == "--h512-hq");
+    bool use_h512_w8 = (flag == "--h512-w8");
+    bool use_h512_hq = (flag == "--h512-hq");
     bool is_target = (mode == "target");
-    const mg::MgqDtype dt_i4 = (use_g256 || use_hybrid_g256) ? mg::MGQ_I4_G256 : mg::MGQ_I4_G128;
-    const mg::MgqDtype dt_i8 = (use_g256 || use_hybrid_g256) ? mg::MGQ_I8_G256 : mg::MGQ_I8_G128;
+    const mg::MgqDtype dt_i4 = use_h512_w8 ? mg::MGQ_I8_H512 : (use_h512 ? mg::MGQ_I4_H512 : ((use_g256 || use_hybrid_g256) ? mg::MGQ_I4_G256 : mg::MGQ_I4_G128));
+    const mg::MgqDtype dt_i8 = use_h512 ? mg::MGQ_I8_H512 : ((use_g256 || use_hybrid_g256) ? mg::MGQ_I8_G256 : mg::MGQ_I8_G128);
     int nthreads = (int)std::min<unsigned>(32, std::max<unsigned>(4, std::thread::hardware_concurrency()));
 
     auto t0 = std::chrono::steady_clock::now();
     mg::SafetensorsStore store;
     store.load_dir(src_dir);
     printf("[quant %s] Loaded %s (%zu tensors, using %d threads)\n",
-           use_hybrid_g256 ? "v3h-HybridG256" : (use_g256 ? "v3-G256" : "v2-G128"), src_dir.c_str(), store.tensors.size(), nthreads);
+           use_h512_w8 ? "v4-MGQ8-W8A8" : (use_h512_hq ? "v4-MGQ4-HQ" : (use_h512 ? "v4-H512-PC" : (use_hybrid_g256 ? "v3h-HybridG256" : (use_g256 ? "v3-G256" : "v2-G128")))),
+           src_dir.c_str(), store.tensors.size(), nthreads);
 
     std::vector<PlanItem> plan;
     for (const auto& [name, ti] : store.tensors) {
@@ -252,7 +377,16 @@ int main(int argc, char** argv) {
                        name.find("layernorm") == std::string::npos &&
                        name.find("embed_tokens") == std::string::npos &&
                        name != "model.language_model.norm.weight") {
-                if (use_hybrid_g256 &&
+                if (use_h512_hq) {
+                    // Promote sensitive projections: all o_proj, all mlp.down_proj, and edge layers 0..2 & 49..51 -> 8-bit W8A8!
+                    int lnum = -1;
+                    auto pos = name.find("layers.");
+                    if (pos != std::string::npos) lnum = std::atoi(name.c_str() + pos + 7);
+                    bool edge = (lnum >= 0 && (lnum <= 2 || lnum >= 49));
+                    bool sens = (name.find("self_attn.o_proj.weight") != std::string::npos ||
+                                 name.find("mlp.down_proj.weight") != std::string::npos);
+                    dt = (edge || sens) ? mg::MGQ_I8_H512 : mg::MGQ_I4_H512;
+                } else if (use_hybrid_g256 &&
                     (name.find("self_attn.o_proj.weight") != std::string::npos ||
                      name.find("mlp.down_proj.weight") != std::string::npos)) {
                     dt = mg::MGQ_I4_G128;
@@ -265,14 +399,14 @@ int main(int argc, char** argv) {
                 (name.find("mlp.") != std::string::npos && name.find("_proj.weight") != std::string::npos) ||
                 name.find("kernel_projection.weight") != std::string::npos ||
                 name == "fc.weight") {
-                dt = dt_i4;
+                dt = dt_i4; // --h512-w8 produces lossless 8-bit W8A8 assistant (~2.7 GiB, max accept rate!)
             } else if (name == "candidate_selector.hidden_projection.weight") {
                 dt = dt_i8;
             }
         }
         plan.push_back({name, name, dt, rows, cols});
         if (is_target && name == "lm_head.weight") {
-            plan.push_back({"lm_head_draft.weight", name, dt_i4, rows, cols});
+            plan.push_back({"lm_head_draft.weight", name, use_h512_w8 ? mg::MGQ_I4_H512 : dt_i4, rows, cols});
         }
     }
     std::sort(plan.begin(), plan.end(), [](const auto& a, const auto& b){ return a.out_name < b.out_name; });
@@ -308,6 +442,22 @@ int main(int argc, char** argv) {
             cur_off = mg::mgq_align_up(cur_off + e.data_bytes);
             e.sb_offset = cur_off;
             e.sb_bytes = (uint64_t)e.rows * (e.cols / e.group_size) * 2; // half [G, N]
+            cur_off = mg::mgq_align_up(cur_off + e.sb_bytes);
+        } else if (e.dtype == mg::MGQ_I4_H512) {
+            e.group_size = 512;
+            e.data_offset = cur_off;
+            e.data_bytes = (uint64_t)e.rows * (e.cols / 2);
+            cur_off = mg::mgq_align_up(cur_off + e.data_bytes);
+            e.sb_offset = cur_off;
+            e.sb_bytes = (uint64_t)e.rows * 4; // float32 [N]
+            cur_off = mg::mgq_align_up(cur_off + e.sb_bytes);
+        } else if (e.dtype == mg::MGQ_I8_H512) {
+            e.group_size = 512;
+            e.data_offset = cur_off;
+            e.data_bytes = (uint64_t)e.rows * e.cols;
+            cur_off = mg::mgq_align_up(cur_off + e.data_bytes);
+            e.sb_offset = cur_off;
+            e.sb_bytes = (uint64_t)e.rows * 4; // float32 [N]
             cur_off = mg::mgq_align_up(cur_off + e.sb_bytes);
         } else if (e.dtype == mg::MGQ_Q8_G64) {
             e.group_size = 64;
@@ -357,6 +507,24 @@ int main(int argc, char** argv) {
             wpos += e.data_bytes;
             pad_to(fd, wpos, e.sb_offset);
             write_all(fd, sbbuf.data(), (size_t)e.sb_bytes);
+            wpos += e.sb_bytes;
+        } else if (e.dtype == mg::MGQ_I4_H512) {
+            qbuf.resize((size_t)e.data_bytes);
+            std::vector<float> fsc(e.rows);
+            quantize_i4_h512((const uint16_t*)ti.ptr, e.rows, e.cols, qbuf.data(), fsc.data(), nthreads);
+            write_all(fd, qbuf.data(), qbuf.size());
+            wpos += e.data_bytes;
+            pad_to(fd, wpos, e.sb_offset);
+            write_all(fd, fsc.data(), (size_t)e.sb_bytes);
+            wpos += e.sb_bytes;
+        } else if (e.dtype == mg::MGQ_I8_H512) {
+            qbuf.resize((size_t)e.data_bytes);
+            std::vector<float> fsc(e.rows);
+            quantize_i8_h512((const uint16_t*)ti.ptr, e.rows, e.cols, (int8_t*)qbuf.data(), fsc.data(), nthreads);
+            write_all(fd, qbuf.data(), qbuf.size());
+            wpos += e.data_bytes;
+            pad_to(fd, wpos, e.sb_offset);
+            write_all(fd, fsc.data(), (size_t)e.sb_bytes);
             wpos += e.sb_bytes;
         } else if (e.dtype == mg::MGQ_Q8_G64) {
             qbuf.resize((size_t)e.data_bytes);

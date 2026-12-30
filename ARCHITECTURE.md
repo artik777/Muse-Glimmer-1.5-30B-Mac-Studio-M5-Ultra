@@ -29,17 +29,20 @@ Implemented in [`shaders/mg_common.h`](shaders/mg_common.h), [`shaders/mg_ops.me
 
 ---
 
-## 3. `MGQ4 v3` (`G256`) & `MGQ4 v2` (`G128`) Quantized Weight Formats (`src/mgq_format.hpp`)
+## 3. `MGQ4v4-GPTQ` (`H512`), `MGQ8` (`W8A8`), `MGQ4v3` (`G256`) & `MGQ4v2` (`G128`) Weight Formats (`src/mgq_format.hpp`)
 
-Single-file 256-byte aligned container produced by our 36-core native C++20 quantizer [`tools/quantize_mgq.cpp`](tools/quantize_mgq.cpp) (`4.55 s` target / `0.44 s` assistant):
+Single-file 256-byte aligned container supporting **arbitrary per-tensor mixing** of `MGQ_I4_H512` (4.000 bpw) and `MGQ_I8_H512` (8.000 bpw) produced by [`tools/quantize_mgq.cpp`](tools/quantize_mgq.cpp) (36-core native, `5.1 s` for `MGQ8`) and [`tools/quantize_gptq.mm`](tools/quantize_gptq.mm) (Apple AMX `Accelerate` BLAS/LAPACK Block-128 Hessian GPTQ + RHT-512):
 
-| Tensor Group | `MGQ4v3` (`--g256`, Recommended) | `MGQ4v2` (`G128`, Legacy) | Role |
-|---|---|---|---|
-| Target `q/gate/o/mlp` projections | `MGQ_I4_G256` (7-pt MSE-clipped `int4b_format`, `4.0625 bpw`, `half[K/256, N]`) | `MGQ_I4_G128` (`4.125 bpw`, `half[K/128, N]`) | Zero-SRAM zero-barrier HW NAX (`BK=256` delivers **`105 TFLOPS`** `W4A8_G256` prefill → **`1,713 tok/s`** & **`1,118 tok/s`** `C=8`!) |
-| Target `k_proj`, `v_proj`, `lm_head` | `MGQ_I8_G256` (`8.0625 bpw`, `half[K/256, N]`) | `MGQ_I8_G128` (`8.125 bpw`) | Exact target logits & KV projections (`SK=1` on `lm_head`) |
-| Target `lm_head_draft.weight` | `MGQ_I4_G256` (`0.68 GiB`) | `MGQ_I4_G128` (`0.69 GiB`) | Ultra-fast DFlash-2 draft logits (`SK=1`) |
-| Target `embed_tokens` & norms | `MGQ_BF16` | `MGQ_BF16` | Lossless token lookup & norms |
-| DFlash-2 Assistant linears & conv proj | `MGQ_I4_G256` + `MGQ_I8_G256` (`df_sel_proj`, `1.46 GiB`) | `MGQ_I4_G128` + `MGQ_I8_G128` (`1.48 GiB`) | 5-layer `Q/K/V/O/MLP/fc/aconv_proj/mconv_proj` (all `W4A8`!) |
+| Tensor Group | `MGQ4v4-GPTQ` (`16.20 GiB`, `97.42%` Fidelity) | `MGQ8` (`27.84 GiB`, `99.93%` Fidelity) | `MGQ4v3` (`G256`) / `MGQ4v2` (`G128`) | Role |
+|---|---|---|---|---|
+| Target `q/gate/o/mlp` projections | `MGQ_I4_H512` (`RHT-512` + Block-128 Hessian GPTQ, `4.000 bpw`, FP32 `W_sc[N]`) | `MGQ_I8_H512` (`RHT-512`, `8.000 bpw`, FP32 `W_sc[N]`) | `MGQ_I4_G256` / `MGQ_I4_G128` | Zero-inner-loop **`209.1 TFLOPS`** NAX (`3,071 tok/s` prefill, **`1,453 tok/s`** `C=8` on `MGQ4v4-GPTQ`; **`3,049 tok/s`** prefill, **`1,221 tok/s`** `C=8` on `MGQ8`!) |
+| Target `k_proj`, `v_proj`, `lm_head` | `MGQ_I8_H512` (`8.000 bpw`) | `MGQ_I8_H512` (`8.000 bpw`) | `MGQ_I8_G256` / `MGQ_I8_G128` | Exact target logits & KV projections |
+| Target `lm_head_draft.weight` | `MGQ_I4_H512` (`0.67 GiB`) | `MGQ_I4_H512` (`0.67 GiB`) | `MGQ_I4_G256` / `MGQ_I4_G128` | Ultra-fast DFlash-2 draft logits |
+| Target `embed_tokens` & norms | `MGQ_BF16` | `MGQ_BF16` | `MGQ_BF16` | Lossless token lookup & norms |
+| DFlash-2 Assistant linears & conv proj | `MGQ_I4_H512` + `MGQ_I8_H512` (`1.44 GiB`) | `MGQ_I4_H512` (`1.44 GiB`, or `MGQ8` `2.68 GiB`) | `MGQ_I4_G256` / `MGQ_I4_G128` | 5-layer `Q/K/V/O/MLP/fc/aconv_proj/mconv_proj` |
+
+- **In-Register Block-512 Randomized Fast Walsh-Hadamard Transform (`mg_rht512_reg` in `shaders/mg_common.h`):** Deterministic Rademacher ±1 sign flip (`(idx * 0x9E3779B1u) ^ (idx >> 3)`) + 9-stage FWHT executed entirely in simdgroup registers (4 local stages + 5 `simd_shuffle_xor` stages, zero TG memory, zero barriers, `~0.25 ms` across all 52 layers at `M=16`). Eliminates activation outliers so per-row `int8_t` activations (`A8`) are **99.93% lossless (`KL = 0.00070`)**, enabling `dynamic_extent` K per-channel NAX at **`209.1 TFLOPS`** (`2.02×` faster than `G256`'s `103.7 TFLOPS`!).
+- **Apple AMX Block-128 Hessian GPTQ (`tools/quantize_gptq.mm`):** Collects exact BF16 layer inputs (`collect_bf16_layer_inputs`) across diverse multi-domain calibration sequences, forms rotated Hessians `H = (1/M) X_rot^T X_rot` via `cblas_ssyrk`, computes upper-triangular inverse Cholesky `U^T U = (H + 0.01·diag_mean·I)^{-1}` via `spotrf_`/`spotri_`/`spotrf_`, and applies Block-128 GPTQ error feedback with `cblas_sgemm` — cutting 4-bit `MGQ4v4` KL divergence by **`2.16×`** (`0.05646 → 0.02611`, **`97.42%` Fidelity**, **`32/32` Top-1**) at zero inference cost!
 
 ---
 

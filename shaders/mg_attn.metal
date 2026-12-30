@@ -325,6 +325,73 @@ void mg_attn_reduce_gated_i8_g256(
     }
 }
 
+// 3d. Wave 15 (MGQ4v4): Fused Attention Reduce + Sigmoid Gate + Block-512 RHT + Per-Row I8 Quantization!
+//     Grid: (rows, 1, 1), TG: (256, 1, 1) -> 8 simdgroups x 512 elems (4 heads/sg) = 4096 = Q_DIM!
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void mg_attn_reduce_gated_i8_h512(
+    device const float* part_o [[buffer(0)]],
+    device const float* part_m [[buffer(1)]],
+    device const float* part_l [[buffer(2)]],
+    device const bfloat* gate  [[buffer(3)]],
+    device char4* out_i8       [[buffer(4)]],
+    device float* out_sc       [[buffer(5)]], // [rows]
+    constant MgAttnArgs& a     [[buffer(6)]],
+    uint r [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float sm_am[8];
+    if (r >= a.rows) return;
+    const uint h = (sg << 2) + (lane >> 3);      // 4 heads per simdgroup, 8 lanes per head
+    const uint d0 = (lane & 7u) << 4;            // 16 contiguous elements within head h
+
+    const ulong base_idx = (ulong(r) * MG_HEADS + h) * a.splits;
+    float m_max = -INFINITY;
+    for (uint sp = 0u; sp < a.splits; ++sp) m_max = max(m_max, part_m[base_idx + sp]);
+
+    float l_tot = 0.0f;
+    float v[16];
+    #pragma clang loop unroll(full)
+    for (uint j = 0u; j < 16u; ++j) v[j] = 0.0f;
+
+    for (uint sp = 0u; sp < a.splits; ++sp) {
+        const float pm = part_m[base_idx + sp];
+        if (pm == -INFINITY) continue;
+        const float w = precise::exp(pm - m_max);
+        l_tot += part_l[base_idx + sp] * w;
+        device const float* po = part_o + (base_idx + sp) * MG_HEAD_DIM + d0;
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 16u; ++j) v[j] += po[j] * w;
+    }
+
+    const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+    const ulong off = (ulong(r) * MG_HEADS + h) * MG_HEAD_DIM + d0;
+    #pragma clang loop unroll(full)
+    for (uint k = 0u; k < 4u; ++k) {
+        const float4 g4 = mg_load_bf16x4(gate + off + (k << 2));
+        const float4 sg4 = 1.0f / (1.0f + precise::exp(-g4));
+        v[k*4u+0u] = (v[k*4u+0u] * inv_l) * sg4.x;
+        v[k*4u+1u] = (v[k*4u+1u] * inv_l) * sg4.y;
+        v[k*4u+2u] = (v[k*4u+2u] * inv_l) * sg4.z;
+        v[k*4u+3u] = (v[k*4u+3u] * inv_l) * sg4.w;
+    }
+
+    mg_rht512_reg(v, lane);
+    float am = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint j = 0u; j < 16u; ++j) am = max(am, fabs(v[j]));
+    am = simd_max(am);
+    if (lane == 0u) sm_am[sg] = am;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float rmax = (lane < 8u) ? sm_am[lane] : 0.0f;
+    rmax = simd_max(rmax);
+    const float gsc = (rmax > 1e-8f) ? (rmax / 127.0f) : 1.0f;
+    const float inv = (rmax > 1e-8f) ? (127.0f / rmax) : 0.0f;
+    mg_store_i8x16(out_i8 + (off >> 2), v, inv);
+    if (sg == 0u && lane == 0u) out_sc[a.sc_row_off + r] = gsc;
+}
+
 #if __METAL_VERSION__ >= 400
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -1283,11 +1350,15 @@ void mg_attn_gqa16_fused_i8(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (sg < 2u) {
+        const ulong off4 = ((ulong(r) * MG_HEADS + (h0 + sg)) * MG_HEAD_DIM) >> 2;
+        if (a.splits == 0u) {
+            reinterpret_cast<device uint2*>(out_i8)[off4 + lane] = mg_pack_bf16x4(yv);
+            return;
+        }
         const bool is_g256 = (a.splits == 256u);
         const float am = is_g256 ? max(sm_am[0], sm_am[1]) : am_sg;
         const float gsc = (am > 1e-8f) ? (am / 127.0f) : 1.0f;
         const float inv = (am > 1e-8f) ? (127.0f / am) : 0.0f;
-        const ulong off4 = ((ulong(r) * MG_HEADS + (h0 + sg)) * MG_HEAD_DIM) >> 2;
         out_i8[off4 + lane] = char4(
             int8_t(rint(clamp(yv.x * inv, -127.0f, 127.0f))),
             int8_t(rint(clamp(yv.y * inv, -127.0f, 127.0f))),
@@ -1428,11 +1499,15 @@ void mg_attn_gqa16_fused_i8_kv8(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (sg < 2u) {
+        const ulong off4 = ((ulong(r) * MG_HEADS + (h0 + sg)) * MG_HEAD_DIM) >> 2;
+        if (a.splits == 0u) {
+            reinterpret_cast<device uint2*>(out_i8)[off4 + lane] = mg_pack_bf16x4(yv);
+            return;
+        }
         const bool is_g256 = (a.splits == 256u);
         const float am = is_g256 ? max(sm_am[0], sm_am[1]) : am_sg;
         const float gsc = (am > 1e-8f) ? (am / 127.0f) : 1.0f;
         const float inv = (am > 1e-8f) ? (127.0f / am) : 0.0f;
-        const ulong off4 = ((ulong(r) * MG_HEADS + (h0 + sg)) * MG_HEAD_DIM) >> 2;
         out_i8[off4 + lane] = char4(
             int8_t(rint(clamp(yv.x * inv, -127.0f, 127.0f))),
             int8_t(rint(clamp(yv.y * inv, -127.0f, 127.0f))),

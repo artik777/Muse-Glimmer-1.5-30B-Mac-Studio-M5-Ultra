@@ -18,6 +18,8 @@ enum MgqDtype : uint32_t {
     MGQ_I8_G128 = 4, // HW int8_t signed [-127..+127]   [N, K]   + half scale [K/128, N] (8.125 bpw, zero-barrier NAX!)
     MGQ_I4_G256 = 5, // HW int4b_format signed [-8..+7] [N, K/2] + half scale [K/256, N] (4.0625 bpw, BK=256 Apple M5+ NAX!)
     MGQ_I8_G256 = 6, // HW int8_t signed [-127..+127]   [N, K]   + half scale [K/256, N] (8.0625 bpw, BK=256 Apple M5+ NAX!)
+    MGQ_I4_H512 = 7, // Block-512 RHT + Per-Channel HW int4b_format [N, K/2] + float scale [N] (4.000 bpw, 209 TFLOPS M5+ NAX!)
+    MGQ_I8_H512 = 8, // Block-512 RHT + Per-Channel HW int8_t       [N, K]   + float scale [N] (8.000 bpw, 209 TFLOPS M5+ NAX!)
 };
 
 struct MgqHeader {

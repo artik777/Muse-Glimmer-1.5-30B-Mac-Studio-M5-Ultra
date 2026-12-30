@@ -460,12 +460,22 @@ def make_handler(worker, model_name):
 
 
 def main():
-    v3_m = os.path.join(DEFAULT_MODELS, "Muse-Glimmer-1.5-30B-DERISKED-MGQ4v3.bin")
-    v3_d = os.path.join(DEFAULT_MODELS, "Muse-Glimmer-1.5-30B-assistant-MGQ4v3.bin")
-    use_v3 = os.path.exists(v3_m) and os.path.exists(v3_d)
-    def_m = v3_m if use_v3 else os.path.join(DEFAULT_MODELS, "Muse-Glimmer-1.5-30B-DERISKED-MGQ4v2.bin")
-    def_d = v3_d if use_v3 else os.path.join(DEFAULT_MODELS, "Muse-Glimmer-1.5-30B-assistant-MGQ4v2.bin")
-    def_n = "Muse-Glimmer-1.5-30B-DERISKED-MGQ4v3" if use_v3 else "Muse-Glimmer-1.5-30B-DERISKED-MGQ4v2"
+    candidates = [
+        ("Muse-Glimmer-1.5-30B-DERISKED-MGQ4v4-GPTQ.bin", "Muse-Glimmer-1.5-30B-assistant-MGQ4v4.bin", "Muse-Glimmer-1.5-30B-DERISKED-MGQ4v4-GPTQ"),
+        ("Muse-Glimmer-1.5-30B-DERISKED-MGQ8.bin",        "Muse-Glimmer-1.5-30B-assistant-MGQ4v4.bin", "Muse-Glimmer-1.5-30B-DERISKED-MGQ8"),
+        ("Muse-Glimmer-1.5-30B-DERISKED-MGQ4-HQ.bin",     "Muse-Glimmer-1.5-30B-assistant-MGQ4v4.bin", "Muse-Glimmer-1.5-30B-DERISKED-MGQ4-HQ"),
+        ("Muse-Glimmer-1.5-30B-DERISKED-MGQ4v3.bin",      "Muse-Glimmer-1.5-30B-assistant-MGQ4v3.bin", "Muse-Glimmer-1.5-30B-DERISKED-MGQ4v3"),
+        ("Muse-Glimmer-1.5-30B-DERISKED-MGQ4v2.bin",      "Muse-Glimmer-1.5-30B-assistant-MGQ4v2.bin", "Muse-Glimmer-1.5-30B-DERISKED-MGQ4v2"),
+    ]
+    def_m = os.path.join(DEFAULT_MODELS, candidates[0][0])
+    def_d = os.path.join(DEFAULT_MODELS, candidates[0][1])
+    def_n = candidates[0][2]
+    for m_name, d_name, tag in candidates:
+        mp = os.path.join(DEFAULT_MODELS, m_name)
+        dp = os.path.join(DEFAULT_MODELS, d_name)
+        if os.path.exists(mp) and os.path.exists(dp):
+            def_m, def_d, def_n = mp, dp, tag
+            break
 
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", default="127.0.0.1")

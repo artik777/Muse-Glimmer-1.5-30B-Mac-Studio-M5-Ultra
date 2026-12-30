@@ -23,6 +23,67 @@ inline uint2 mg_pack_bf16x4(float4 v) {
         as_type<uint>(bfloat2(bfloat(v.x), bfloat(v.y))),
         as_type<uint>(bfloat2(bfloat(v.z), bfloat(v.w))));
 }
+
+// Block-512 Randomized Fast Walsh-Hadamard Transform (RHT-512) in registers:
+//   1 simdgroup (32 lanes x 16 contiguous elements = 512 elements), ZERO threadgroup memory, ZERO barriers!
+//   Matches tools/quantize_mgq.cpp rht512_inplace() bit-for-bit.
+inline bool mg_rht512_neg(uint idx) {
+    uint h = (idx * 0x9E3779B1u) ^ (idx >> 3);
+    h ^= h >> 16;
+    return (h & 1u) != 0u;
+}
+
+inline void mg_rht512_reg(thread float v[16], uint lane) {
+    const uint base = lane << 4;
+    #pragma clang loop unroll(full)
+    for (uint j = 0u; j < 16u; ++j) {
+        if (mg_rht512_neg(base + j)) v[j] = -v[j];
+    }
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < 16; i += 2) { float a = v[i], b = v[i+1]; v[i] = a + b; v[i+1] = a - b; }
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < 16; i += 4) {
+        float a0 = v[i], b0 = v[i+2], a1 = v[i+1], b1 = v[i+3];
+        v[i] = a0 + b0; v[i+2] = a0 - b0; v[i+1] = a1 + b1; v[i+3] = a1 - b1;
+    }
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < 16; i += 8) {
+        #pragma clang loop unroll(full)
+        for (int j = 0; j < 4; ++j) {
+            float a = v[i+j], b = v[i+j+4];
+            v[i+j] = a + b; v[i+j+4] = a - b;
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (int j = 0; j < 8; ++j) {
+        float a = v[j], b = v[j+8];
+        v[j] = a + b; v[j+8] = a - b;
+    }
+    #pragma clang loop unroll(full)
+    for (uint s = 0u; s < 5u; ++s) {
+        const uint mask = 1u << s;
+        const bool hi = (lane & mask) != 0u;
+        #pragma clang loop unroll(full)
+        for (int j = 0; j < 16; ++j) {
+            const float other = simd_shuffle_xor(v[j], ushort(mask));
+            v[j] = hi ? (other - v[j]) : (v[j] + other);
+        }
+    }
+    constexpr float inv_sqrt512 = 0.04419417382415922f;
+    #pragma clang loop unroll(full)
+    for (int j = 0; j < 16; ++j) v[j] *= inv_sqrt512;
+}
+
+inline void mg_store_i8x16(device char4* dst4, thread const float v[16], float inv_sc) {
+    #pragma clang loop unroll(full)
+    for (uint k = 0u; k < 4u; ++k) {
+        dst4[k] = char4(
+            int8_t(rint(clamp(v[k * 4u + 0u] * inv_sc, -127.0f, 127.0f))),
+            int8_t(rint(clamp(v[k * 4u + 1u] * inv_sc, -127.0f, 127.0f))),
+            int8_t(rint(clamp(v[k * 4u + 2u] * inv_sc, -127.0f, 127.0f))),
+            int8_t(rint(clamp(v[k * 4u + 3u] * inv_sc, -127.0f, 127.0f))));
+    }
+}
 #else
 #include <cstdint>
 using uint = uint32_t;
