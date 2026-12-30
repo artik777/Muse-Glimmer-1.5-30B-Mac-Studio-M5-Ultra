@@ -461,6 +461,7 @@ def make_handler(worker, model_name):
 
 def main():
     candidates = [
+        ("Muse-Glimmer-1.5-30B-DERISKED-MGQ5-Ultra.bin",  "Muse-Glimmer-1.5-30B-assistant-MGQ4v4.bin", "Muse-Glimmer-1.5-30B-DERISKED-MGQ5-Ultra"),
         ("Muse-Glimmer-1.5-30B-DERISKED-MGQ4v4-GPTQ.bin", "Muse-Glimmer-1.5-30B-assistant-MGQ4v4.bin", "Muse-Glimmer-1.5-30B-DERISKED-MGQ4v4-GPTQ"),
         ("Muse-Glimmer-1.5-30B-DERISKED-MGQ8.bin",        "Muse-Glimmer-1.5-30B-assistant-MGQ4v4.bin", "Muse-Glimmer-1.5-30B-DERISKED-MGQ8"),
         ("Muse-Glimmer-1.5-30B-DERISKED-MGQ4-HQ.bin",     "Muse-Glimmer-1.5-30B-assistant-MGQ4v4.bin", "Muse-Glimmer-1.5-30B-DERISKED-MGQ4-HQ"),

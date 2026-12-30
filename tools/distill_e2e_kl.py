@@ -171,10 +171,10 @@ def make_smooth_layer(L, l_idx, H512, consts, clamp_log=0.25):
     def fn(h, d_in, d_pa, d_pf, d_pff, d_q, d_ag, d_k, d_v, d_o, d_mg, d_mu, d_md):
         M = h.shape[0]
         x_in = rht512_smooth(rms_norm_fp32(h, L["in_ln"] + d_in, MG_RMS_EPS, True), H512)
-        q = qlinear_smooth(x_in, L["q_wq"], L["q_sc"] * mx.exp(mx.clip(d_q, -clamp_log, clamp_log)), 4, consts)
-        ag = qlinear_smooth(x_in, L["ag_wq"], L["ag_sc"] * mx.exp(mx.clip(d_ag, -clamp_log, clamp_log)), 4, consts)
-        k = qlinear_smooth(x_in, L["k_wq"], L["k_sc"] * mx.exp(mx.clip(d_k, -clamp_log, clamp_log)), 8, consts)
-        v = qlinear_smooth(x_in, L["v_wq"], L["v_sc"] * mx.exp(mx.clip(d_v, -clamp_log, clamp_log)), 8, consts)
+        q = qlinear_smooth(x_in, L["q_wq"], L["q_sc"] * mx.exp(mx.clip(d_q, -clamp_log, clamp_log)), L["q_bits"], consts)
+        ag = qlinear_smooth(x_in, L["ag_wq"], L["ag_sc"] * mx.exp(mx.clip(d_ag, -clamp_log, clamp_log)), L["ag_bits"], consts)
+        k = qlinear_smooth(x_in, L["k_wq"], L["k_sc"] * mx.exp(mx.clip(d_k, -clamp_log, clamp_log)), L["k_bits"], consts)
+        v = qlinear_smooth(x_in, L["v_wq"], L["v_sc"] * mx.exp(mx.clip(d_v, -clamp_log, clamp_log)), L["v_bits"], consts)
 
         q = (rms_norm_fp32(q.reshape(1, M, MG_HEADS, MG_HEAD_DIM), None, MG_RMS_EPS, False) * MG_QK_SCALE).transpose(0, 2, 1, 3)
         k = rms_norm_fp32(k.reshape(1, M, MG_KV_HEADS, MG_HEAD_DIM), None, MG_RMS_EPS, False).transpose(0, 2, 1, 3)
@@ -184,13 +184,13 @@ def make_smooth_layer(L, l_idx, H512, consts, clamp_log=0.25):
             k = mx.fast.rope(k, dims=MG_HEAD_DIM, traditional=False, base=MG_ROPE_THETA, scale=1.0, offset=0)
         attn = mx.fast.scaled_dot_product_attention(q, k, v, scale=1.0 / math.sqrt(MG_HEAD_DIM), mask="causal")
         gated = attn.transpose(0, 2, 1, 3).reshape(M, MG_HEADS * MG_HEAD_DIM) * mx.sigmoid(ag)
-        o = qlinear_smooth(rht512_smooth(gated, H512), L["o_wq"], L["o_sc"] * mx.exp(mx.clip(d_o, -clamp_log, clamp_log)), 4, consts)
+        o = qlinear_smooth(rht512_smooth(gated, H512), L["o_wq"], L["o_sc"] * mx.exp(mx.clip(d_o, -clamp_log, clamp_log)), L["o_bits"], consts)
         h = h + rms_norm_fp32(o, L["pa_ln"] + d_pa, MG_POST_NORM_EPS, True)
 
         x_m = rht512_smooth(rms_norm_fp32(h, L["pf_ln"] + d_pf, MG_RMS_EPS, True), H512)
-        mg = qlinear_smooth(x_m, L["mg_wq"], L["mg_sc"] * mx.exp(mx.clip(d_mg, -clamp_log, clamp_log)), 4, consts)
-        mu = qlinear_smooth(x_m, L["mu_wq"], L["mu_sc"] * mx.exp(mx.clip(d_mu, -clamp_log, clamp_log)), 4, consts)
-        md = qlinear_smooth(rht512_smooth((mg * mx.sigmoid(mg)) * mu, H512), L["md_wq"], L["md_sc"] * mx.exp(mx.clip(d_md, -clamp_log, clamp_log)), 4, consts)
+        mg = qlinear_smooth(x_m, L["mg_wq"], L["mg_sc"] * mx.exp(mx.clip(d_mg, -clamp_log, clamp_log)), L["mg_bits"], consts)
+        mu = qlinear_smooth(x_m, L["mu_wq"], L["mu_sc"] * mx.exp(mx.clip(d_mu, -clamp_log, clamp_log)), L["mu_bits"], consts)
+        md = qlinear_smooth(rht512_smooth((mg * mx.sigmoid(mg)) * mu, H512), L["md_wq"], L["md_sc"] * mx.exp(mx.clip(d_md, -clamp_log, clamp_log)), L["md_bits"], consts)
         h = h + rms_norm_fp32(md, L["pff_ln"] + d_pff, MG_POST_NORM_EPS, True)
         return h
 

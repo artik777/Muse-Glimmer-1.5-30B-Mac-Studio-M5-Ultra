@@ -13,6 +13,7 @@ SHADERS = os.path.join(REPO_ROOT, "shaders")
 
 def _default_pair():
     candidates = [
+        ("Muse-Glimmer-1.5-30B-DERISKED-MGQ5-Ultra.bin",  "Muse-Glimmer-1.5-30B-assistant-MGQ4v4.bin"),
         ("Muse-Glimmer-1.5-30B-DERISKED-MGQ4v4-GPTQ.bin", "Muse-Glimmer-1.5-30B-assistant-MGQ4v4.bin"),
         ("Muse-Glimmer-1.5-30B-DERISKED-MGQ8.bin",        "Muse-Glimmer-1.5-30B-assistant-MGQ4v4.bin"),
         ("Muse-Glimmer-1.5-30B-DERISKED-MGQ4-HQ.bin",     "Muse-Glimmer-1.5-30B-assistant-MGQ4v4.bin"),

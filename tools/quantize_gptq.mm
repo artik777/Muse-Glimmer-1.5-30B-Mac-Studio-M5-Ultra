@@ -28,6 +28,7 @@
 #include <fstream>
 #include <numeric>
 #include <sstream>
+#include <unordered_set>
 #include <string>
 #include <thread>
 #include <unistd.h>
@@ -945,7 +946,7 @@ struct QuantResult {
 
 int main(int argc, char** argv) {
     if (argc < 5) {
-        fprintf(stderr, "Usage: %s <bf16_dir> <shaders_dir> <cal_ids.txt> <out.bin> [--alpha-qep 0.5] [--cd 3] [--no-swiglu-opt]\n", argv[0]);
+        fprintf(stderr, "Usage: %s <bf16_dir> <shaders_dir> <cal_ids.txt> <out.bin> [--alpha-qep 0.5] [--cd 2] [--no-swiglu-opt] [--w8-mask mask.txt]\n", argv[0]);
         return 1;
     }
     std::string src_dir = argv[1];
@@ -956,6 +957,7 @@ int main(int argc, char** argv) {
     double alpha_qep_down = 0.35;
     int cd_sweeps = 2;
     bool use_swiglu_opt = true;
+    std::unordered_set<std::string> w8_mask;
     for (int i = 5; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--alpha-qep" && i + 1 < argc) {
@@ -965,8 +967,17 @@ int main(int argc, char** argv) {
             cd_sweeps = std::stoi(argv[++i]);
         } else if (a == "--no-swiglu-opt") {
             use_swiglu_opt = false;
+        } else if (a == "--w8-mask" && i + 1 < argc) {
+            std::ifstream mf(argv[++i]);
+            if (!mf) { fprintf(stderr, "Cannot open w8 mask %s\n", argv[i]); return 1; }
+            std::string line;
+            while (std::getline(mf, line)) {
+                while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) line.pop_back();
+                if (!line.empty() && line[0] != '#') w8_mask.insert(line);
+            }
         }
     }
+    auto is_w8 = [&](const std::string& nm) { return w8_mask.count(nm) > 0; };
     int nthreads = (int)std::min<unsigned>(32, std::max<unsigned>(4, std::thread::hardware_concurrency()));
 
     auto t0 = std::chrono::steady_clock::now();
@@ -990,8 +1001,8 @@ int main(int argc, char** argv) {
     }
     size_t tot_cal = 0;
     for (auto& s : cal_seqs) tot_cal += s.size();
-    printf("[gptq v2] Loaded %zu seqs (%zu tokens) | QEP(attn/gu=%.2f, down=%.2f) | CD=%d | SwiGLU-Opt=%d | threads=%d\n",
-           cal_seqs.size(), tot_cal, alpha_qep_attn, alpha_qep_down, cd_sweeps, (int)use_swiglu_opt, nthreads);
+    printf("[gptq v2] Loaded %zu seqs (%zu tokens) | QEP(attn/gu=%.2f, down=%.2f) | CD=%d | SwiGLU-Opt=%d | W8-Mask=%zu | threads=%d\n",
+           cal_seqs.size(), tot_cal, alpha_qep_attn, alpha_qep_down, cd_sweeps, (int)use_swiglu_opt, w8_mask.size(), nthreads);
 
     mg::SafetensorsStore store;
     store.load_dir(src_dir);
@@ -1041,22 +1052,34 @@ int main(int argc, char** argv) {
                             mg::GlimmerEngine::QuantTensorSlice& v_out) {
         tl0 = std::chrono::steady_clock::now();
         std::string p = "model.language_model.layers." + std::to_string(l) + ".";
-        auto wt = compute_sink_weights(x_q, M, MG_HIDDEN, seq_lens, 0.05f, nthreads);
-        auto gm = compute_streaming_grams(x_bf, x_q, wt, M, MG_HIDDEN, nthreads);
-        auto sv = prepare_solver(gm, MG_HIDDEN, 0.01, 0.03);
-
-        const auto& tq = store.get(p + "self_attn.q_proj.weight");
-        const auto& tg = store.get(p + "self_attn.gate_proj.weight");
-        auto Wq = load_and_rotate_bf16((const uint16_t*)tq.ptr, MG_Q_DIM, MG_HIDDEN, nullptr, nullptr, nthreads);
-        auto Wg = load_and_rotate_bf16((const uint16_t*)tg.ptr, MG_Q_DIM, MG_HIDDEN, nullptr, nullptr, nthreads);
-
-        lq_last = quant_w4_solver(p + "self_attn.q_proj.weight",    Wq, MG_Q_DIM, MG_HIDDEN, gm, sv, alpha_qep_attn);
-        lg_last = quant_w4_solver(p + "self_attn.gate_proj.weight", Wg, MG_Q_DIM, MG_HIDDEN, gm, sv, alpha_qep_attn);
+        std::string nq = p + "self_attn.q_proj.weight";
+        std::string ng = p + "self_attn.gate_proj.weight";
+        bool q_w8 = is_w8(nq), g_w8 = is_w8(ng);
+        if (q_w8 && g_w8) {
+            quant_w8(nq); quant_w8(ng);
+            lq_last = 0.0; lg_last = 0.0;
+        } else {
+            auto wt = compute_sink_weights(x_q, M, MG_HIDDEN, seq_lens, 0.05f, nthreads);
+            auto gm = compute_streaming_grams(x_bf, x_q, wt, M, MG_HIDDEN, nthreads);
+            auto sv = prepare_solver(gm, MG_HIDDEN, 0.01, 0.03);
+            if (q_w8) { quant_w8(nq); lq_last = 0.0; }
+            else {
+                const auto& tq = store.get(nq);
+                auto Wq = load_and_rotate_bf16((const uint16_t*)tq.ptr, MG_Q_DIM, MG_HIDDEN, nullptr, nullptr, nthreads);
+                lq_last = quant_w4_solver(nq, Wq, MG_Q_DIM, MG_HIDDEN, gm, sv, alpha_qep_attn);
+            }
+            if (g_w8) { quant_w8(ng); lg_last = 0.0; }
+            else {
+                const auto& tg = store.get(ng);
+                auto Wg = load_and_rotate_bf16((const uint16_t*)tg.ptr, MG_Q_DIM, MG_HIDDEN, nullptr, nullptr, nthreads);
+                lg_last = quant_w4_solver(ng, Wg, MG_Q_DIM, MG_HIDDEN, gm, sv, alpha_qep_attn);
+            }
+        }
         quant_w8(p + "self_attn.k_proj.weight");
         quant_w8(p + "self_attn.v_proj.weight");
 
-        q_out = make_slice(p + "self_attn.q_proj.weight");
-        g_out = make_slice(p + "self_attn.gate_proj.weight");
+        q_out = make_slice(nq);
+        g_out = make_slice(ng);
         k_out = make_slice(p + "self_attn.k_proj.weight");
         v_out = make_slice(p + "self_attn.v_proj.weight");
     };
@@ -1064,14 +1087,19 @@ int main(int argc, char** argv) {
     hooks.on_attn_o = [&](uint32_t l, const std::vector<uint16_t>& x_bf, const std::vector<uint16_t>& x_q,
                           uint32_t M, mg::GlimmerEngine::QuantTensorSlice& o_out) {
         std::string p = "model.language_model.layers." + std::to_string(l) + ".";
-        auto wt = compute_sink_weights(x_q, M, MG_Q_DIM, seq_lens, 0.05f, nthreads);
-        auto gm = compute_streaming_grams(x_bf, x_q, wt, M, MG_Q_DIM, nthreads);
-        auto sv = prepare_solver(gm, MG_Q_DIM, 0.01, 0.03);
-
-        const auto& to = store.get(p + "self_attn.o_proj.weight");
-        auto Wo = load_and_rotate_bf16((const uint16_t*)to.ptr, MG_HIDDEN, MG_Q_DIM, nullptr, nullptr, nthreads);
-        lo_last = quant_w4_solver(p + "self_attn.o_proj.weight", Wo, MG_HIDDEN, MG_Q_DIM, gm, sv, alpha_qep_attn);
-        o_out = make_slice(p + "self_attn.o_proj.weight");
+        std::string no = p + "self_attn.o_proj.weight";
+        if (is_w8(no)) {
+            quant_w8(no);
+            lo_last = 0.0;
+        } else {
+            auto wt = compute_sink_weights(x_q, M, MG_Q_DIM, seq_lens, 0.05f, nthreads);
+            auto gm = compute_streaming_grams(x_bf, x_q, wt, M, MG_Q_DIM, nthreads);
+            auto sv = prepare_solver(gm, MG_Q_DIM, 0.01, 0.03);
+            const auto& to = store.get(no);
+            auto Wo = load_and_rotate_bf16((const uint16_t*)to.ptr, MG_HIDDEN, MG_Q_DIM, nullptr, nullptr, nthreads);
+            lo_last = quant_w4_solver(no, Wo, MG_HIDDEN, MG_Q_DIM, gm, sv, alpha_qep_attn);
+        }
+        o_out = make_slice(no);
     };
 
     hooks.on_mlp_gu = [&](uint32_t l, const std::vector<uint16_t>& x_bf, std::vector<uint16_t>& x_q,
@@ -1079,26 +1107,47 @@ int main(int argc, char** argv) {
                           mg::GlimmerEngine::QuantTensorSlice& mg_out,
                           mg::GlimmerEngine::QuantTensorSlice& mu_out) {
         std::string p = "model.language_model.layers." + std::to_string(l) + ".";
-        auto wt = compute_sink_weights(x_q, M, MG_HIDDEN, seq_lens, 0.0f, nthreads);
-        auto gm = compute_streaming_grams(x_bf, x_q, wt, M, MG_HIDDEN, nthreads);
-        auto sv = prepare_solver(gm, MG_HIDDEN, 0.01, 0.03);
-
-        const auto& tmg = store.get(p + "mlp.gate_proj.weight");
-        const auto& tmu = store.get(p + "mlp.up_proj.weight");
-        auto Wmg = load_and_rotate_bf16((const uint16_t*)tmg.ptr, MG_INTERMEDIATE, MG_HIDDEN, nullptr, nullptr, nthreads);
-        auto Wmu = load_and_rotate_bf16((const uint16_t*)tmu.ptr, MG_INTERMEDIATE, MG_HIDDEN, nullptr, nullptr, nthreads);
-
-        lmg_last = quant_w4_solver(p + "mlp.gate_proj.weight", Wmg, MG_INTERMEDIATE, MG_HIDDEN, gm, sv, alpha_qep_attn);
-        lmu_last = quant_w4_solver(p + "mlp.up_proj.weight",   Wmu, MG_INTERMEDIATE, MG_HIDDEN, gm, sv, alpha_qep_attn);
-
-        mg_out = make_slice(p + "mlp.gate_proj.weight");
-        mu_out = make_slice(p + "mlp.up_proj.weight");
+        std::string nmg = p + "mlp.gate_proj.weight";
+        std::string nmu = p + "mlp.up_proj.weight";
+        bool mg_w8 = is_w8(nmg), mu_w8 = is_w8(nmu);
+        if (mg_w8 && mu_w8) {
+            quant_w8(nmg); quant_w8(nmu);
+            lmg_last = 0.0; lmu_last = 0.0;
+        } else {
+            auto wt = compute_sink_weights(x_q, M, MG_HIDDEN, seq_lens, 0.0f, nthreads);
+            auto gm = compute_streaming_grams(x_bf, x_q, wt, M, MG_HIDDEN, nthreads);
+            auto sv = prepare_solver(gm, MG_HIDDEN, 0.01, 0.03);
+            if (mg_w8) { quant_w8(nmg); lmg_last = 0.0; }
+            else {
+                const auto& tmg = store.get(nmg);
+                auto Wmg = load_and_rotate_bf16((const uint16_t*)tmg.ptr, MG_INTERMEDIATE, MG_HIDDEN, nullptr, nullptr, nthreads);
+                lmg_last = quant_w4_solver(nmg, Wmg, MG_INTERMEDIATE, MG_HIDDEN, gm, sv, alpha_qep_attn);
+            }
+            if (mu_w8) { quant_w8(nmu); lmu_last = 0.0; }
+            else {
+                const auto& tmu = store.get(nmu);
+                auto Wmu = load_and_rotate_bf16((const uint16_t*)tmu.ptr, MG_INTERMEDIATE, MG_HIDDEN, nullptr, nullptr, nthreads);
+                lmu_last = quant_w4_solver(nmu, Wmu, MG_INTERMEDIATE, MG_HIDDEN, gm, sv, alpha_qep_attn);
+            }
+        }
+        mg_out = make_slice(nmg);
+        mu_out = make_slice(nmu);
     };
 
     hooks.on_mlp_down = [&](uint32_t l, const std::vector<uint16_t>& x_bf_in, std::vector<uint16_t>& x_q,
                             uint32_t M, mg::GlimmerEngine::QuantTensorSlice& md_out) {
         std::string p = "model.language_model.layers." + std::to_string(l) + ".";
-        const auto& tmd = store.get(p + "mlp.down_proj.weight");
+        std::string nmd = p + "mlp.down_proj.weight";
+        if (is_w8(nmd)) {
+            quant_w8(nmd);
+            md_out = make_slice(nmd);
+            double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - tl0).count();
+            printf("[gptq v2 L%02u] %.1fs | W8-down | rel_loss: q=%.4f g=%.4f o=%.4f mg=%.4f mu=%.4f md=W8\n",
+                   l, dt, lq_last, lg_last, lo_last, lmg_last, lmu_last);
+            fflush(stdout);
+            return;
+        }
+        const auto& tmd = store.get(nmd);
         const uint16_t* md_ptr = (const uint16_t*)tmd.ptr;
 
         auto wt_raw = compute_sink_weights(x_q, M, MG_INTERMEDIATE, seq_lens, 0.0f, nthreads);
@@ -1153,7 +1202,7 @@ int main(int argc, char** argv) {
             for (uint32_t i = 0; i < MG_INTERMEDIATE; ++i) qr_u.scales[i] /= d_scale[i];
 
             auto permute_rows = [&](QuantResult& qr) {
-                const size_t row_bytes = qr.cols / 2;
+                const size_t row_bytes = (qr.dtype == mg::MGQ_I8_H512) ? (size_t)qr.cols : (size_t)(qr.cols / 2);
                 std::vector<uint8_t> nd(qr.data.size());
                 std::vector<float> ns(qr.rows);
                 for (uint32_t new_r = 0; new_r < qr.rows; ++new_r) {

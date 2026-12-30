@@ -169,6 +169,12 @@ All experiments were run on the same **Apple Mac Studio M5 Ultra** (`36` CPU cor
     - **Negative Result Documented — Selective Boundary-Flip Discrete QAT-STE (`du` from `du=0`):**
       - Initializing continuous offsets `du = 0` at already-rounded `Q_v2` integers creates a `±0.50` dead-zone wall: tiny steps (`rms(du) ~ 0.004`) flip `0%` of weights while larger steps (`lr_du >= 0.015`) perturb `20.7B` non-boundary weights simultaneously before boundary feedback arrives. Smooth-FP32 `W_sc` + `RMSNorm` distillation proved far cleaner and strictly monotonic on validation KL.
 
+17. **Wave 17 Findings (`v1.10.0` — `MGQ5-Ultra` `19.27 GiB`: Per-Matrix KL/GiB Hybrid Dual-Stream QEP + E2E Logit-KL → `98.89%` Fidelity / `KL = 0.01115` / `32/32` Top-1, `99.22%` Multi-Domain):**
+    - **104-Block Real GPTQ-v2 Sensitivity Discovery:** Contrary to naive "edge-layers-only" heuristics (`L0–L2`, `L49–L51`), exact per-layer KL/GiB scanning revealed that `Muse-Glimmer-1.5-30B`'s early MLP layers (`L00–L16`) are up to **`10×` LESS sensitive** than its mid-late reasoning core (`L19–L48`, peaking at `L23, L24, L36, L40–L44`).
+    - **Pareto Knee Analysis (`16.20 → 27.84 GiB`):** Moving `+3.07 GiB` (`16.20 → 19.27 GiB`) cuts KL by **`-38.8%`** (`0.01822 → 0.01115`, `~0.0023 KL/GiB`), whereas moving the remaining `+8.57 GiB` (`19.27 → 27.84 GiB`) yields only `~0.0012 KL/GiB`.
+    - **Per-Matrix Hybrid Dual-Stream QEP (`tools/quantize_gptq.mm --w8-mask`, `49,152` balanced tokens across FineWeb-Edu + WikiText-2 + Code + UltraChat + GSM8K, `37 min`):** Placed the top `24` `mlp.down_proj` (`+1.45 GiB`, `1.82×` higher KL/GiB ROI than `Gate+Up`), top `6` `mlp.gate+up` (`+0.73 GiB`), and top `22` `Attention (Q+Gate+O)` (`+0.82 GiB`) into native `MGQ_I8_H512` (`102` W8 tensors), recalibrating all remaining 4-bit weights through the exact hybrid `W4/W8` residual stream (`0.01173` raw → **`0.01115` / `98.89%` Fidelity, `32/32` Top-1, `32/32` Top-5** after 2-epoch `tools/distill_e2e_kl.py` mixed-precision E2E Logit-KL refinement; **`99.22%` Fidelity / `KL = 0.00785`** across 4,088 multi-domain validation tokens!).
+    - **Verified Quality & Speed:** Passes **`5 / 5 PASS`** quality gates (`RING_OK`, `16K NIAH PASS`, Blackfrost abliteration `PASS`) + **`64/64` `T=0.8`** lossless sampling parity, running at **`2,954–3,060 tok/s`** 8K Prefill, `32.6 ms/step` `C=1`, `43.0 ms/step` `C=4`, `73.8 ms/step` `C=8`.
+
 ---
 
 ## Future Directions (`v2.0+`)
