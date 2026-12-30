@@ -3357,6 +3357,426 @@ void GlimmerEngine::collect_bf16_layer_inputs(
     }
 }
 
+void GlimmerEngine::collect_dual_layer_inputs(
+    const std::vector<std::vector<uint32_t>>& seqs,
+    const DualLayerCalibCallbacks& cb_hooks)
+{
+    @autoreleasepool {
+        const size_t S = seqs.size();
+        if (S == 0) return;
+        uint32_t max_len = 0, tot_rows = 0;
+        for (const auto& sq : seqs) {
+            max_len = std::max(max_len, (uint32_t)sq.size());
+            tot_rows += (uint32_t)sq.size();
+        }
+        auto mk_sh = [&](size_t sz) {
+            return [impl_->dev newBufferWithLength:sz options:MTLResourceStorageModeShared];
+        };
+        id<MTLBuffer> stg_h    = mk_sh((size_t)max_len * MG_HIDDEN * 2);
+        id<MTLBuffer> stg_attn = mk_sh((size_t)max_len * MG_HIDDEN * 2);
+        id<MTLBuffer> stg_o    = mk_sh((size_t)max_len * MG_Q_DIM * 2);
+        id<MTLBuffer> stg_mlp  = mk_sh((size_t)max_len * MG_HIDDEN * 2);
+        id<MTLBuffer> stg_down = mk_sh((size_t)max_len * MG_INTERMEDIATE * 2);
+
+        // Reusable shared Metal weight/scale buffers for exact quantized W4A8/W8A8 H512 propagation
+        id<MTLBuffer> w_a  = mk_sh(144ULL * 1024ULL * 1024ULL);
+        id<MTLBuffer> w_b  = mk_sh(144ULL * 1024ULL * 1024ULL);
+        id<MTLBuffer> w_c  = mk_sh(16ULL  * 1024ULL * 1024ULL);
+        id<MTLBuffer> w_d  = mk_sh(16ULL  * 1024ULL * 1024ULL);
+        id<MTLBuffer> sc_a = mk_sh(128ULL * 1024ULL);
+        id<MTLBuffer> sc_b = mk_sh(128ULL * 1024ULL);
+        id<MTLBuffer> sc_c = mk_sh(128ULL * 1024ULL);
+        id<MTLBuffer> sc_d = mk_sh(128ULL * 1024ULL);
+
+        auto upload_slice = [&](const QuantTensorSlice& sl, id<MTLBuffer> wb, id<MTLBuffer> sb) {
+            size_t wb_len = (sl.dtype == MGQ_I4_H512)
+                ? ((size_t)sl.rows * (sl.cols / 2))
+                : ((size_t)sl.rows * sl.cols);
+            std::memcpy(wb.contents, sl.data, wb_len);
+            std::memcpy(sb.contents, sl.scales, (size_t)sl.rows * sizeof(float));
+        };
+        auto encode_q_lin = [&](id<MTLComputeCommandEncoder> enc,
+                                id<MTLBuffer> x_i8, id<MTLBuffer> x_sc,
+                                const QuantTensorSlice& sl, id<MTLBuffer> wb, id<MTLBuffer> sb,
+                                id<MTLBuffer> y_bf16, uint32_t M) {
+            MgGemmArgs ga{M, sl.rows, sl.cols, 1u};
+            bool is_i8 = (sl.dtype == MGQ_I8_H512);
+            [enc setComputePipelineState:(is_i8 ? impl_->pso_w8a8_h512_pf_64x64_sg2 : impl_->pso_w4a8_h512_pf_64x64_sg2)];
+            [enc setBuffer:x_i8 offset:0 atIndex:0];
+            [enc setBuffer:x_sc offset:0 atIndex:1];
+            [enc setBuffer:wb offset:0 atIndex:2];
+            [enc setBuffer:sb offset:0 atIndex:3];
+            [enc setBuffer:y_bf16 offset:0 atIndex:4];
+            [enc setBytes:&ga length:sizeof(ga) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake((sl.rows + 63u) / 64u, (M + 63u) / 64u, 1)
+                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        };
+
+        // 0. Embed + weightless RMSNorm for all sequences -> h_bf16[s] & h_q[s]
+        std::vector<std::vector<uint16_t>> h_bf16(S), h_q(S);
+        for (size_t s = 0; s < S; ++s) {
+            uint32_t chunk = (uint32_t)seqs[s].size();
+            std::memcpy(impl_->buf_ids.contents, seqs[s].data(), chunk * sizeof(uint32_t));
+            id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            MgNormArgs na{MG_HIDDEN, chunk, MG_RMS_EPS, MG_POST_NORM_EPS, 1};
+            [enc setComputePipelineState:impl_->pso_embed_norm];
+            [enc setBuffer:impl_->buf_ids offset:0 atIndex:0];
+            [enc setBuffer:impl_->embed_tokens.buf offset:impl_->embed_tokens.offset atIndex:1];
+            [enc setBuffer:impl_->buf_h offset:0 atIndex:2];
+            [enc setBytes:&na length:sizeof(na) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(chunk, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc endEncoding];
+            id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+            [bl copyFromBuffer:impl_->buf_h sourceOffset:0 toBuffer:stg_h destinationOffset:0 size:(size_t)chunk * MG_HIDDEN * 2];
+            [bl endEncoding];
+            [cb commit]; [cb waitUntilCompleted];
+            h_bf16[s].resize((size_t)chunk * MG_HIDDEN);
+            std::memcpy(h_bf16[s].data(), stg_h.contents, (size_t)chunk * MG_HIDDEN * 2);
+            h_q[s] = h_bf16[s];
+        }
+
+        std::vector<uint16_t> all_attn_bf((size_t)tot_rows * MG_HIDDEN);
+        std::vector<uint16_t> all_o_bf((size_t)tot_rows * MG_Q_DIM);
+        std::vector<uint16_t> all_mlp_bf((size_t)tot_rows * MG_HIDDEN);
+        std::vector<uint16_t> all_down_bf((size_t)tot_rows * MG_INTERMEDIATE);
+
+        std::vector<uint16_t> all_attn_q((size_t)tot_rows * MG_HIDDEN);
+        std::vector<uint16_t> all_o_q((size_t)tot_rows * MG_Q_DIM);
+        std::vector<uint16_t> all_mlp_q((size_t)tot_rows * MG_HIDDEN);
+        std::vector<uint16_t> all_down_q((size_t)tot_rows * MG_INTERMEDIATE);
+
+        const float sm_scale = 1.0f / std::sqrt((float)MG_HEAD_DIM);
+
+        for (uint32_t l = 0; l < MG_LAYERS; ++l) {
+            const auto& lw = impl_->layers[l];
+            const auto& lk = impl_->kv[l];
+
+            // --- PASS 1: Exact BF16 forward for layer l (collects all 4 BF16 inputs + updates h_bf16) ---
+            size_t row_off = 0;
+            for (size_t s = 0; s < S; ++s) {
+                uint32_t chunk = (uint32_t)seqs[s].size();
+                std::memcpy(stg_h.contents, h_bf16[s].data(), (size_t)chunk * MG_HIDDEN * 2);
+                id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
+                {
+                    id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+                    [bl copyFromBuffer:stg_h sourceOffset:0 toBuffer:impl_->buf_h destinationOffset:0 size:(size_t)chunk * MG_HIDDEN * 2];
+                    [bl endEncoding];
+                }
+                {
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                    MgNormArgs na{MG_HIDDEN, chunk, MG_RMS_EPS, MG_POST_NORM_EPS, 1};
+                    [enc setComputePipelineState:impl_->pso_rms_norm];
+                    [enc setBuffer:impl_->buf_h offset:0 atIndex:0];
+                    [enc setBuffer:lw.input_ln.buf offset:lw.input_ln.offset atIndex:1];
+                    [enc setBuffer:impl_->buf_xnorm offset:0 atIndex:2];
+                    [enc setBytes:&na length:sizeof(na) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(chunk, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc endEncoding];
+                }
+                {
+                    id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+                    [bl copyFromBuffer:impl_->buf_xnorm sourceOffset:0 toBuffer:stg_attn destinationOffset:0 size:(size_t)chunk * MG_HIDDEN * 2];
+                    [bl endEncoding];
+                }
+                {
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                    auto barrier = [&]() { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
+                    impl_->encode_linear(enc, impl_->buf_xnorm, 0, lw.q_proj,    impl_->buf_q,     0, chunk, MG_Q_DIM,  MG_HIDDEN, false);
+                    impl_->encode_linear(enc, impl_->buf_xnorm, 0, lw.k_proj,    impl_->buf_k,     0, chunk, MG_KV_DIM, MG_HIDDEN, false);
+                    impl_->encode_linear(enc, impl_->buf_xnorm, 0, lw.v_proj,    impl_->buf_v,     0, chunk, MG_KV_DIM, MG_HIDDEN, false);
+                    impl_->encode_linear(enc, impl_->buf_xnorm, 0, lw.attn_gate, impl_->buf_agate, 0, chunk, MG_Q_DIM,  MG_HIDDEN, false);
+                    barrier();
+                    MgQkRopeArgs qa{};
+                    qa.rows = chunk; qa.start_pos = 0; qa.kv_stride = lk.stride;
+                    qa.ring_mask = lk.ring_mask; qa.theta = lk.is_sliding ? MG_ROPE_THETA : 0.0f; qa.is_tree = 0u;
+                    impl_->encode_qk_rope_kv(enc, 0, 0, 0, lk, qa);
+                    barrier();
+                    MgAttnArgs aa{};
+                    aa.rows = chunk; aa.start_pos = 0; aa.kv_stride = lk.stride;
+                    aa.ring_mask = lk.ring_mask; aa.window = lk.is_sliding ? MG_SLIDING_WINDOW : 0u;
+                    aa.splits = 1u; aa.sm_scale = sm_scale; aa.is_tree = 0u;
+                    impl_->encode_attn_prefill(enc, lk, aa);
+                    barrier();
+                    impl_->encode_linear(enc, impl_->buf_attn, 0, lw.o_proj, impl_->buf_upd, 0, chunk, MG_HIDDEN, MG_Q_DIM, false);
+                    barrier();
+                    MgNormArgs na{MG_HIDDEN, chunk, MG_RMS_EPS, MG_POST_NORM_EPS, 1};
+                    [enc setComputePipelineState:impl_->pso_post_add_pre];
+                    [enc setBuffer:impl_->buf_h offset:0 atIndex:0];
+                    [enc setBuffer:impl_->buf_upd offset:0 atIndex:1];
+                    [enc setBuffer:lw.post_attn_ln.buf offset:lw.post_attn_ln.offset atIndex:2];
+                    [enc setBuffer:lw.pre_ffn_ln.buf offset:lw.pre_ffn_ln.offset atIndex:3];
+                    [enc setBuffer:impl_->buf_xnorm offset:0 atIndex:4];
+                    [enc setBytes:&na length:sizeof(na) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(chunk, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc endEncoding];
+                }
+                {
+                    id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+                    [bl copyFromBuffer:impl_->buf_attn  sourceOffset:0 toBuffer:stg_o   destinationOffset:0 size:(size_t)chunk * MG_Q_DIM * 2];
+                    [bl copyFromBuffer:impl_->buf_xnorm sourceOffset:0 toBuffer:stg_mlp destinationOffset:0 size:(size_t)chunk * MG_HIDDEN * 2];
+                    [bl endEncoding];
+                }
+                {
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                    auto barrier = [&]() { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
+                    impl_->encode_linear(enc, impl_->buf_xnorm, 0, lw.mlp_gate, impl_->buf_mgate, 0, chunk, MG_INTERMEDIATE, MG_HIDDEN, false);
+                    impl_->encode_linear(enc, impl_->buf_xnorm, 0, lw.mlp_up,   impl_->buf_mup,   0, chunk, MG_INTERMEDIATE, MG_HIDDEN, false);
+                    barrier();
+                    uint32_t count4 = (chunk * MG_INTERMEDIATE) >> 2;
+                    [enc setComputePipelineState:impl_->pso_swiglu];
+                    [enc setBuffer:impl_->buf_mgate offset:0 atIndex:0];
+                    [enc setBuffer:impl_->buf_mup offset:0 atIndex:1];
+                    [enc setBuffer:impl_->buf_mact offset:0 atIndex:2];
+                    [enc setBytes:&count4 length:sizeof(count4) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake((count4 + 255) / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    barrier();
+                    impl_->encode_linear(enc, impl_->buf_mact, 0, lw.mlp_down, impl_->buf_upd, 0, chunk, MG_HIDDEN, MG_INTERMEDIATE, false);
+                    barrier();
+                    bool last_l = (l == MG_LAYERS - 1);
+                    const WeightView& next_pre = last_l ? impl_->final_norm : impl_->layers[l + 1].input_ln;
+                    MgNormArgs na{MG_HIDDEN, chunk, MG_RMS_EPS, MG_POST_NORM_EPS, last_l ? 0u : 1u};
+                    [enc setComputePipelineState:impl_->pso_post_add_pre];
+                    [enc setBuffer:impl_->buf_h offset:0 atIndex:0];
+                    [enc setBuffer:impl_->buf_upd offset:0 atIndex:1];
+                    [enc setBuffer:lw.post_ffn_ln.buf offset:lw.post_ffn_ln.offset atIndex:2];
+                    [enc setBuffer:next_pre.buf offset:next_pre.offset atIndex:3];
+                    [enc setBuffer:impl_->buf_xnorm offset:0 atIndex:4];
+                    [enc setBytes:&na length:sizeof(na) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(chunk, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc endEncoding];
+                }
+                {
+                    id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+                    [bl copyFromBuffer:impl_->buf_mact sourceOffset:0 toBuffer:stg_down destinationOffset:0 size:(size_t)chunk * MG_INTERMEDIATE * 2];
+                    [bl copyFromBuffer:impl_->buf_h    sourceOffset:0 toBuffer:stg_h    destinationOffset:0 size:(size_t)chunk * MG_HIDDEN * 2];
+                    [bl endEncoding];
+                }
+                [cb commit]; [cb waitUntilCompleted];
+                if (cb.error) throw std::runtime_error(cb.error.localizedDescription.UTF8String);
+
+                std::memcpy(all_attn_bf.data() + row_off * MG_HIDDEN,       stg_attn.contents, (size_t)chunk * MG_HIDDEN * 2);
+                std::memcpy(all_o_bf.data()    + row_off * MG_Q_DIM,        stg_o.contents,    (size_t)chunk * MG_Q_DIM * 2);
+                std::memcpy(all_mlp_bf.data()  + row_off * MG_HIDDEN,       stg_mlp.contents,  (size_t)chunk * MG_HIDDEN * 2);
+                std::memcpy(all_down_bf.data() + row_off * MG_INTERMEDIATE, stg_down.contents, (size_t)chunk * MG_INTERMEDIATE * 2);
+                std::memcpy(h_bf16[s].data(),                               stg_h.contents,    (size_t)chunk * MG_HIDDEN * 2);
+                row_off += chunk;
+            }
+
+            // --- PASS 2A: Quantized Attention Q/G/K/V ---
+            row_off = 0;
+            for (size_t s = 0; s < S; ++s) {
+                uint32_t chunk = (uint32_t)seqs[s].size();
+                std::memcpy(stg_h.contents, h_q[s].data(), (size_t)chunk * MG_HIDDEN * 2);
+                id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
+                { id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder]; [bl copyFromBuffer:stg_h sourceOffset:0 toBuffer:impl_->buf_h destinationOffset:0 size:(size_t)chunk * MG_HIDDEN * 2]; [bl endEncoding]; }
+                {
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    MgNormArgs na{MG_HIDDEN, chunk, MG_RMS_EPS, MG_POST_NORM_EPS, 1};
+                    [enc setComputePipelineState:impl_->pso_rms_norm];
+                    [enc setBuffer:impl_->buf_h offset:0 atIndex:0];
+                    [enc setBuffer:lw.input_ln.buf offset:lw.input_ln.offset atIndex:1];
+                    [enc setBuffer:impl_->buf_xnorm offset:0 atIndex:2];
+                    [enc setBytes:&na length:sizeof(na) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(chunk, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc endEncoding];
+                }
+                { id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder]; [bl copyFromBuffer:impl_->buf_xnorm sourceOffset:0 toBuffer:stg_attn destinationOffset:0 size:(size_t)chunk * MG_HIDDEN * 2]; [bl endEncoding]; }
+                [cb commit]; [cb waitUntilCompleted];
+                std::memcpy(all_attn_q.data() + row_off * MG_HIDDEN, stg_attn.contents, (size_t)chunk * MG_HIDDEN * 2);
+                row_off += chunk;
+            }
+
+            QuantTensorSlice q_sl{}, g_sl{}, k_sl{}, v_sl{};
+            cb_hooks.on_attn_qkv(l, all_attn_bf, all_attn_q, tot_rows, q_sl, g_sl, k_sl, v_sl);
+            upload_slice(q_sl, w_a, sc_a); upload_slice(g_sl, w_b, sc_b);
+            upload_slice(k_sl, w_c, sc_c); upload_slice(v_sl, w_d, sc_d);
+
+            row_off = 0;
+            for (size_t s = 0; s < S; ++s) {
+                uint32_t chunk = (uint32_t)seqs[s].size();
+                std::memcpy(stg_attn.contents, all_attn_q.data() + row_off * MG_HIDDEN, (size_t)chunk * MG_HIDDEN * 2);
+                id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
+                { id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder]; [bl copyFromBuffer:stg_attn sourceOffset:0 toBuffer:impl_->buf_upd destinationOffset:0 size:(size_t)chunk * MG_HIDDEN * 2]; [bl endEncoding]; }
+                {
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                    auto barrier = [&]() { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
+                    uint32_t dr[2] = {MG_HIDDEN, chunk};
+                    [enc setComputePipelineState:impl_->pso_quant_bf16_i8_h512];
+                    [enc setBuffer:impl_->buf_upd offset:0 atIndex:0];
+                    [enc setBuffer:impl_->buf_xnorm offset:0 atIndex:1];
+                    [enc setBuffer:impl_->buf_act_sc offset:0 atIndex:2];
+                    [enc setBytes:dr length:sizeof(dr) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(chunk, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+                    barrier();
+                    encode_q_lin(enc, impl_->buf_xnorm, impl_->buf_act_sc, q_sl, w_a, sc_a, impl_->buf_q,     chunk);
+                    encode_q_lin(enc, impl_->buf_xnorm, impl_->buf_act_sc, g_sl, w_b, sc_b, impl_->buf_agate, chunk);
+                    encode_q_lin(enc, impl_->buf_xnorm, impl_->buf_act_sc, k_sl, w_c, sc_c, impl_->buf_k,     chunk);
+                    encode_q_lin(enc, impl_->buf_xnorm, impl_->buf_act_sc, v_sl, w_d, sc_d, impl_->buf_v,     chunk);
+                    barrier();
+                    MgQkRopeArgs qa{};
+                    qa.rows = chunk; qa.start_pos = 0; qa.kv_stride = lk.stride;
+                    qa.ring_mask = lk.ring_mask; qa.theta = lk.is_sliding ? MG_ROPE_THETA : 0.0f; qa.is_tree = 0u;
+                    impl_->encode_qk_rope_kv(enc, 0, 0, 0, lk, qa);
+                    barrier();
+                    MgAttnArgs aa{};
+                    aa.rows = chunk; aa.start_pos = 0; aa.kv_stride = lk.stride;
+                    aa.ring_mask = lk.ring_mask; aa.window = lk.is_sliding ? MG_SLIDING_WINDOW : 0u;
+                    aa.splits = 1u; aa.sm_scale = sm_scale; aa.is_tree = 0u;
+                    impl_->encode_attn_prefill(enc, lk, aa);
+                    [enc endEncoding];
+                }
+                { id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder]; [bl copyFromBuffer:impl_->buf_attn sourceOffset:0 toBuffer:stg_o destinationOffset:0 size:(size_t)chunk * MG_Q_DIM * 2]; [bl endEncoding]; }
+                [cb commit]; [cb waitUntilCompleted];
+                std::memcpy(all_o_q.data() + row_off * MG_Q_DIM, stg_o.contents, (size_t)chunk * MG_Q_DIM * 2);
+                row_off += chunk;
+            }
+
+            // --- PASS 2B: Quantized O_proj -> h_q (post-attn) + all_mlp_q ---
+            QuantTensorSlice o_sl{};
+            cb_hooks.on_attn_o(l, all_o_bf, all_o_q, tot_rows, o_sl);
+            upload_slice(o_sl, w_a, sc_a);
+
+            row_off = 0;
+            for (size_t s = 0; s < S; ++s) {
+                uint32_t chunk = (uint32_t)seqs[s].size();
+                std::memcpy(stg_h.contents, h_q[s].data(), (size_t)chunk * MG_HIDDEN * 2);
+                std::memcpy(stg_o.contents, all_o_q.data() + row_off * MG_Q_DIM, (size_t)chunk * MG_Q_DIM * 2);
+                id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
+                {
+                    id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+                    [bl copyFromBuffer:stg_h sourceOffset:0 toBuffer:impl_->buf_h destinationOffset:0 size:(size_t)chunk * MG_HIDDEN * 2];
+                    [bl copyFromBuffer:stg_o sourceOffset:0 toBuffer:impl_->buf_attn destinationOffset:0 size:(size_t)chunk * MG_Q_DIM * 2];
+                    [bl endEncoding];
+                }
+                {
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                    auto barrier = [&]() { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
+                    uint32_t dr[2] = {MG_Q_DIM, chunk};
+                    [enc setComputePipelineState:impl_->pso_quant_bf16_i8_h512];
+                    [enc setBuffer:impl_->buf_attn offset:0 atIndex:0];
+                    [enc setBuffer:impl_->buf_xnorm offset:0 atIndex:1];
+                    [enc setBuffer:impl_->buf_act_sc offset:0 atIndex:2];
+                    [enc setBytes:dr length:sizeof(dr) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(chunk, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+                    barrier();
+                    encode_q_lin(enc, impl_->buf_xnorm, impl_->buf_act_sc, o_sl, w_a, sc_a, impl_->buf_upd, chunk);
+                    barrier();
+                    MgNormArgs na{MG_HIDDEN, chunk, MG_RMS_EPS, MG_POST_NORM_EPS, 1};
+                    [enc setComputePipelineState:impl_->pso_post_add_pre];
+                    [enc setBuffer:impl_->buf_h offset:0 atIndex:0];
+                    [enc setBuffer:impl_->buf_upd offset:0 atIndex:1];
+                    [enc setBuffer:lw.post_attn_ln.buf offset:lw.post_attn_ln.offset atIndex:2];
+                    [enc setBuffer:lw.pre_ffn_ln.buf offset:lw.pre_ffn_ln.offset atIndex:3];
+                    [enc setBuffer:impl_->buf_xnorm offset:0 atIndex:4];
+                    [enc setBytes:&na length:sizeof(na) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(chunk, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc endEncoding];
+                }
+                {
+                    id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+                    [bl copyFromBuffer:impl_->buf_h     sourceOffset:0 toBuffer:stg_h   destinationOffset:0 size:(size_t)chunk * MG_HIDDEN * 2];
+                    [bl copyFromBuffer:impl_->buf_xnorm sourceOffset:0 toBuffer:stg_mlp destinationOffset:0 size:(size_t)chunk * MG_HIDDEN * 2];
+                    [bl endEncoding];
+                }
+                [cb commit]; [cb waitUntilCompleted];
+                std::memcpy(h_q[s].data(), stg_h.contents, (size_t)chunk * MG_HIDDEN * 2);
+                std::memcpy(all_mlp_q.data() + row_off * MG_HIDDEN, stg_mlp.contents, (size_t)chunk * MG_HIDDEN * 2);
+                row_off += chunk;
+            }
+
+            // --- PASS 2C: Quantized MLP Gate + Up -> SwiGLU -> all_down_q ---
+            QuantTensorSlice mg_sl{}, mu_sl{};
+            cb_hooks.on_mlp_gu(l, all_mlp_bf, all_mlp_q, tot_rows, mg_sl, mu_sl);
+            upload_slice(mg_sl, w_a, sc_a); upload_slice(mu_sl, w_b, sc_b);
+
+            row_off = 0;
+            for (size_t s = 0; s < S; ++s) {
+                uint32_t chunk = (uint32_t)seqs[s].size();
+                std::memcpy(stg_mlp.contents, all_mlp_q.data() + row_off * MG_HIDDEN, (size_t)chunk * MG_HIDDEN * 2);
+                id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
+                { id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder]; [bl copyFromBuffer:stg_mlp sourceOffset:0 toBuffer:impl_->buf_upd destinationOffset:0 size:(size_t)chunk * MG_HIDDEN * 2]; [bl endEncoding]; }
+                {
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                    auto barrier = [&]() { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
+                    uint32_t dr[2] = {MG_HIDDEN, chunk};
+                    [enc setComputePipelineState:impl_->pso_quant_bf16_i8_h512];
+                    [enc setBuffer:impl_->buf_upd offset:0 atIndex:0];
+                    [enc setBuffer:impl_->buf_xnorm offset:0 atIndex:1];
+                    [enc setBuffer:impl_->buf_act_sc offset:0 atIndex:2];
+                    [enc setBytes:dr length:sizeof(dr) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(chunk, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+                    barrier();
+                    encode_q_lin(enc, impl_->buf_xnorm, impl_->buf_act_sc, mg_sl, w_a, sc_a, impl_->buf_mgate, chunk);
+                    encode_q_lin(enc, impl_->buf_xnorm, impl_->buf_act_sc, mu_sl, w_b, sc_b, impl_->buf_mup,   chunk);
+                    barrier();
+                    uint32_t count4 = (chunk * MG_INTERMEDIATE) >> 2;
+                    [enc setComputePipelineState:impl_->pso_swiglu];
+                    [enc setBuffer:impl_->buf_mgate offset:0 atIndex:0];
+                    [enc setBuffer:impl_->buf_mup offset:0 atIndex:1];
+                    [enc setBuffer:impl_->buf_mact offset:0 atIndex:2];
+                    [enc setBytes:&count4 length:sizeof(count4) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake((count4 + 255) / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc endEncoding];
+                }
+                { id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder]; [bl copyFromBuffer:impl_->buf_mact sourceOffset:0 toBuffer:stg_down destinationOffset:0 size:(size_t)chunk * MG_INTERMEDIATE * 2]; [bl endEncoding]; }
+                [cb commit]; [cb waitUntilCompleted];
+                std::memcpy(all_down_q.data() + row_off * MG_INTERMEDIATE, stg_down.contents, (size_t)chunk * MG_INTERMEDIATE * 2);
+                row_off += chunk;
+            }
+
+            // --- PASS 2D: Quantized MLP Down -> h_q (layer l+1 input!) ---
+            QuantTensorSlice md_sl{};
+            cb_hooks.on_mlp_down(l, all_down_bf, all_down_q, tot_rows, md_sl);
+            upload_slice(md_sl, w_a, sc_a);
+
+            row_off = 0;
+            for (size_t s = 0; s < S; ++s) {
+                uint32_t chunk = (uint32_t)seqs[s].size();
+                std::memcpy(stg_h.contents, h_q[s].data(), (size_t)chunk * MG_HIDDEN * 2);
+                std::memcpy(stg_down.contents, all_down_q.data() + row_off * MG_INTERMEDIATE, (size_t)chunk * MG_INTERMEDIATE * 2);
+                id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
+                {
+                    id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+                    [bl copyFromBuffer:stg_h    sourceOffset:0 toBuffer:impl_->buf_h    destinationOffset:0 size:(size_t)chunk * MG_HIDDEN * 2];
+                    [bl copyFromBuffer:stg_down sourceOffset:0 toBuffer:impl_->buf_mact destinationOffset:0 size:(size_t)chunk * MG_INTERMEDIATE * 2];
+                    [bl endEncoding];
+                }
+                {
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                    auto barrier = [&]() { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
+                    uint32_t dr[2] = {MG_INTERMEDIATE, chunk};
+                    [enc setComputePipelineState:impl_->pso_quant_bf16_i8_h512];
+                    [enc setBuffer:impl_->buf_mact offset:0 atIndex:0];
+                    [enc setBuffer:impl_->buf_mgate offset:0 atIndex:1];
+                    [enc setBuffer:impl_->buf_act_sc offset:0 atIndex:2];
+                    [enc setBytes:dr length:sizeof(dr) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(chunk, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+                    barrier();
+                    encode_q_lin(enc, impl_->buf_mgate, impl_->buf_act_sc, md_sl, w_a, sc_a, impl_->buf_upd, chunk);
+                    barrier();
+                    bool last_l = (l == MG_LAYERS - 1);
+                    const WeightView& next_pre = last_l ? impl_->final_norm : impl_->layers[l + 1].input_ln;
+                    MgNormArgs na{MG_HIDDEN, chunk, MG_RMS_EPS, MG_POST_NORM_EPS, last_l ? 0u : 1u};
+                    [enc setComputePipelineState:impl_->pso_post_add_pre];
+                    [enc setBuffer:impl_->buf_h offset:0 atIndex:0];
+                    [enc setBuffer:impl_->buf_upd offset:0 atIndex:1];
+                    [enc setBuffer:lw.post_ffn_ln.buf offset:lw.post_ffn_ln.offset atIndex:2];
+                    [enc setBuffer:next_pre.buf offset:next_pre.offset atIndex:3];
+                    [enc setBuffer:impl_->buf_xnorm offset:0 atIndex:4];
+                    [enc setBytes:&na length:sizeof(na) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(chunk, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc endEncoding];
+                }
+                { id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder]; [bl copyFromBuffer:impl_->buf_h sourceOffset:0 toBuffer:stg_h destinationOffset:0 size:(size_t)chunk * MG_HIDDEN * 2]; [bl endEncoding]; }
+                [cb commit]; [cb waitUntilCompleted];
+                std::memcpy(h_q[s].data(), stg_h.contents, (size_t)chunk * MG_HIDDEN * 2);
+                row_off += chunk;
+            }
+        }
+    }
+}
+
 std::vector<uint32_t> GlimmerEngine::generate_greedy(
     const std::vector<uint32_t>& prompt_tokens,
     int max_new_tokens,

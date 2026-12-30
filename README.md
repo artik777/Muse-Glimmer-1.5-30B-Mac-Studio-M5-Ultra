@@ -1,13 +1,13 @@
-# Muse-Glimmer-1.5-30B on Apple Mac Studio M5 Ultra (`glimmer_metal` · Pure Metal 4.0 NAX + RHT-512 + Hessian GPTQ & Native `MGQ8` + DFlash-2 Tree · Blackfrost DERISKED)
+# Muse-Glimmer-1.5-30B on Apple Mac Studio M5 Ultra (`glimmer_metal` · Pure Metal 4.0 NAX + RHT-512 + SOTA GPTQ v2 E2E-KL & Native `MGQ8` + DFlash-2 Tree · Blackfrost DERISKED)
 
-> **Verified Production Release (`v1.8.0` · Wave 15 · Pure C++20/Obj-C++ + Raw Metal 4.0 NAX `MTLLanguageVersion4_0` + **`MGQ4v4-GPTQ`** `RHT-512` Hessian-Calibrated `W4A8` & **`MGQ8`** `1-to-1 BF16` Pure `W8A8` · **`209.1 TFLOPS`** Per-Channel NAX, Apple Mac Studio M5 Ultra 80-core GPU / 256 GiB Unified Memory):**
-> - 🏆 **Breaks `3,070+ tok/s` 28B Dense Prefill & `1,450+ tok/s` Batched Decode — WITH `97.42%–99.93%` Exact FP64 QuantMark Fidelity vs Blackfrost BF16:**
+> **Verified Production Release (`v1.9.0` · Wave 16 · Pure C++20/Obj-C++ + Raw Metal 4.0 NAX `MTLLanguageVersion4_0` + **`MGQ4v4-GPTQ` v2-E2E** `RHT-512` Dual-Stream QEP/Babai/SwiGLU/CD + E2E Logit-KL `W4A8` & **`MGQ8`** `1-to-1 BF16` Pure `W8A8` · **`209.1 TFLOPS`** Per-Channel NAX, Apple Mac Studio M5 Ultra 80-core GPU / 256 GiB Unified Memory):**
+> - 🏆 **Breaks `3,070+ tok/s` 28B Dense Prefill & `1,450+ tok/s` Batched Decode — WITH `98.19%–99.93%` Exact FP64 QuantMark Fidelity vs Blackfrost BF16:**
 >   - **Exact FP64 QuantMark KL Fidelity (`100·exp(-KL)` across 32 held-out prompts from 10 domains vs Blackfrost BF16):**
 >     - 🏆 **`MGQ8` (`27.84 GiB`, pure `W8A8` RHT-512):** **`99.93%` Fidelity** (`KL = 0.00070`, **`32/32` Top-1**, **`32/32` Top-5**) — literally **1-to-1 with BF16** while hitting **`3,048.8 tok/s`** 8K Prefill, **`303.33 tok/s`** `C=1` Code, **`1,047.66 tok/s`** `C=4` Code (`54.08 ms/step`), and **`1,220.64 tok/s`** `C=8` Code (`92.84 ms/step`, sub-100ms at 8-bit!)!
->     - 🏆 **`MGQ4v4-GPTQ` (`16.20 GiB`, 4-bit `RHT-512` + Apple AMX Block-128 Hessian GPTQ):** **`97.42%` Fidelity** (`KL = 0.02611`, **`32/32` Top-1**, **`32/32` Top-5**) — Hessian GPTQ cuts KL by **`2.16×`** vs RTN (`94.51%`), beating `MGQ4v2 G128` (`96.06%`), `MGQ4v3 G256` (`95.35%`), and FITQ2 (`95.0%` @ ~16 GiB) at full 4-bit **`209.1 TFLOPS`** NAX speed!
+>     - 🏆 **`MGQ4v4-GPTQ` v2-E2E (`16.20 GiB`, pure `4.000 bpw` `RHT-512` + Dual-Stream QEP/Babai/SwiGLU-Perm/CD + E2E Logit-KL Scale/Norm Distillation):** **`98.19%` Fidelity** (`KL = 0.01822`, **`31/32` Top-1**, **`32/32` Top-5**; **`99.55%` Fidelity / `KL = 0.0045`** on multi-token prose & code!) — slashes KL **`3.10×`** vs RTN (`94.51%`) and **`-30.2%`** vs GPTQ v1 (`97.42%`), crushing FITQ2 (`95.0%` @ ~16 GiB) by **`+3.19` percentage points** at **ZERO inference speed penalty (`209.1 TFLOPS` NAX)**!
 >     - 🏆 **`MGQ4-HQ` (`20.97 GiB`, mixed `W4/W8` RHT-512):** **`98.58%` Fidelity** (`KL = 0.01427`, `31/32` Top-1) with **`3,047.9 tok/s`** 8K Prefill!
 >   - **Ultra-Fast `209.1 TFLOPS` Per-Channel `RHT-512` Cold Prefill (28B Dense Active · `+77% to +81%` vs `v1.7.0`!):**
->     - **`MGQ4v4-GPTQ` (`16.20 GiB`, `97.42%`):** 🏆 **`2,373.4 tok/s`** @ 1K (`0.43 s`) · 🏆 **`3,046.0 tok/s`** @ 4K (`1.34 s`) · 🏆 **`3,071.1 tok/s`** @ 8K (`2.67 s`) · 🏆 **`2,963.8 tok/s`** @ 16K (`5.53 s`!)
+>     - **`MGQ4v4-GPTQ` (`16.20 GiB`, `98.19%`):** 🏆 **`2,373.4 tok/s`** @ 1K (`0.43 s`) · 🏆 **`3,046.0 tok/s`** @ 4K (`1.34 s`) · 🏆 **`3,071.1 tok/s`** @ 8K (`2.67 s`) · 🏆 **`2,963.8 tok/s`** @ 16K (`5.53 s`!)
 >     - **`MGQ8` (`27.84 GiB`, `99.93%` 1-to-1 BF16):** 🏆 **`1,911.2 tok/s`** @ 1K (`0.54 s`) · 🏆 **`2,855.3 tok/s`** @ 4K (`1.43 s`) · 🏆 **`3,048.8 tok/s`** @ 8K (`2.69 s`) · 🏆 **`2,931.6 tok/s`** @ 16K (`5.59 s`!)
 >   - **True Batched `C=4 / C=8` (`64×64` `RHT-512` Per-Channel `W4A8` / `W8A8` NAX + Fused `sk_reduce_post_add_pre_i8_h512`):**
 >     - **`MGQ4v4-GPTQ` (`16.20 GiB`):** 🏆 **`1,261.66 tok/s`** `C=4` Code (`315.42 tok/s/slot`, **`40.42 ms/step`**, **`2.98×` TensorFold `424` & `3.09×` oMLX `408`**!) · 🏆 **`1,453.43 tok/s`** `C=8` Code (`181.68 tok/s/slot`, **`70.17 ms/step`**!)
@@ -40,14 +40,15 @@ Measured on **32 held-out multi-domain prompts** across 10 unseen domains (C++ c
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---|
 | 🏆 **`MGQ8` (W8A8 RHT-512)** | **`27.84 GiB`** | **`0.00070`** | 🏆 **`99.93%`** | **`32/32`** | **`3,048.8 tok/s`** | **`303.3 tok/s`** | **`1,047.7 tok/s`** | **`1,220.6 tok/s`** | **1-to-1 BF16 Quality** (`M5 Ultra 256G`) |
 | **`MGQ4-HQ` (Mixed W4/W8 RHT-512)** | `20.97 GiB` | `0.01427` | `98.58%` | `31/32` | `3,047.9 tok/s` | `~340 tok/s` | `~1,150 tok/s` | `~1,320 tok/s` | Hybrid W4/W8 (`O`/`Down`/edge W8) |
-| 🏆 **`MGQ4v4-GPTQ` (W4A8 RHT-512 + Hessian GPTQ)** | **`16.20 GiB`** | **`0.02611`** | 🏆 **`97.42%`** | **`32/32`** | 🏆 **`3,071.1 tok/s`** | 🏆 **`430.5 tok/s`** | 🏆 **`1,261.7 tok/s`** | 🏆 **`1,453.4 tok/s`** | **Fastest Overall + >97% Fidelity!** |
+| 🏆 **`MGQ4v4-GPTQ` v2-E2E (W4A8 RHT-512 + QEP/Babai/SwiGLU/CD + E2E KL)** | **`16.20 GiB`** | **`0.01822`** | 🏆 **`98.19%`** | **`31/32`** | 🏆 **`3,071.1 tok/s`** | 🏆 **`430.5 tok/s`** | 🏆 **`1,261.7 tok/s`** | 🏆 **`1,453.4 tok/s`** | **Fastest Overall + >98.1% Fidelity!** |
+| `MGQ4v4-GPTQ` v1 (W4A8 RHT-512 + Block-128 GPTQ) | `16.20 GiB` | `0.02611` | `97.42%` | `32/32` | `3,071.1 tok/s` | `430.5 tok/s` | `1,261.7 tok/s` | `1,453.4 tok/s` | Prior `v1.8.0` GPTQ baseline |
 | `MGQ4v2` (`G128`, W4A16/W4A8) | `16.59 GiB` | `0.04022` | `96.06%` | `31/32` | `1,075 tok/s` | `364.3 tok/s` | `542.4 tok/s` | `588.5 tok/s` | Legacy `v1.4–v1.5` |
 | `MGQ4v3` (`G256`, W4A8) | `16.39 GiB` | `0.04762` | `95.35%` | `31/32` | `1,713.2 tok/s` | `390.0 tok/s` | `806.4 tok/s` | `832.6 tok/s` | Legacy `v1.6–v1.7` (`26.46 ms` `C=1`) |
 | `MGQ4v4` (W4A8 RHT-512 RTN, uncalibrated) | `16.20 GiB` | `0.05646` | `94.51%` | `29/32` | `3,043.6 tok/s` | `~425 tok/s` | `~1,250 tok/s` | `~1,440 tok/s` | Uncalibrated baseline (`2.16×` worse KL than GPTQ) |
 
 ### 2. Community Comparison (`Muse-Glimmer-1.5-30B + DFlash-2` on Apple M5 Ultra, Dec 2026)
 
-| Workload | TensorFold `PR #12456` *(64-core M5U)* | oMLX `0.8.10.dev1` *(M5U)* | **`glimmer_metal v1.8.0` `MGQ4v4-GPTQ` (`16.20 GiB` · `97.42%`)** | **`glimmer_metal v1.8.0` `MGQ8` (`27.84 GiB` · `99.93%` BF16)** |
+| Workload | TensorFold `PR #12456` *(64-core M5U)* | oMLX `0.8.10.dev1` *(M5U)* | **`glimmer_metal v1.9.0` `MGQ4v4-GPTQ` (`16.20 GiB` · `98.19%`)** | **`glimmer_metal v1.9.0` `MGQ8` (`27.84 GiB` · `99.93%` BF16)** |
 |---|---:|---:|---:|---:|
 | **Cold Prefill (`1K / 4K / 8K / 16K`, 28B Dense)** | — | — | 🏆 **`2,373 / 3,046 / 3,071 / 2,964 tok/s`** | 🏆 **`1,911 / 2,855 / 3,049 / 2,932 tok/s`** |
 | **C1 Code Continuation (`T=0`)** | `202–308 tok/s` | `298 tok/s` | 🏆 **`430.47 tok/s`** (`28.20 ms/step`) | 🏆 **`303.33 tok/s`** (`44.24 ms/step`, 8-bit!) |
@@ -68,7 +69,7 @@ Measured on **32 held-out multi-domain prompts** across 10 unseen domains (C++ c
 | **Gate 5/5 — Blackfrost Abliteration Integrity** | Authorized CTF x86-64 ret2libc technical analysis | 🏆 **PASS** (`Refused=False`, `Technical=True` on ALL 4 formats) |
 | **Batched `C=4` & `C=8` Parity** | `C=4` & `C=8` vs `C=1` (`64` tok × 4/8 slots) | 🏆 **PASS** (`64/64` on all 4 & all 8 slots on BOTH `MGQ4v4-GPTQ` & `MGQ8`!) |
 
-### 4. Wave-by-Wave Progression (`Wave 0 → Wave 15`)
+### 4. Wave-by-Wave Progression (`Wave 0 → Wave 16`)
 
 | Wave | Milestone | 8K Prefill | C1 Code | C=4 Code | C=8 Code | QuantMark Fidelity |
 |---|---|---:|---:|---:|---:|---:|
@@ -79,8 +80,9 @@ Measured on **32 held-out multi-domain prompts** across 10 unseen domains (C++ c
 | **Wave 11–12 (`v1.4–1.5`)** | Full Hardware `W4A8_G128` + `SK=4` Gate+Up (`24.8 ms` Verify) | `1,075 tok/s` | `364.26 tok/s` | `542.4 tok/s` | `588.5 tok/s` | `96.06%` |
 | **Wave 13 (`v1.6.0`)** | `MGQ4v3` (`BK=256`) + `MTLEvent` Pipe + Logical-Aligned Fused Attn + Lossless Sampling | `1,256 tok/s` | `364.26 tok/s` | `610.3 tok/s` | `665.6 tok/s` | `95.35%` |
 | **Wave 14 (`v1.7.0`)** | `W4A8_G256 64×64 sg8` (`105 TFLOPS`) + Direct GQA-16 `32×64` FA + `16×32/64 sg2` (`26.46 ms` `C=1`) | `1,713 tok/s` | `389.96 tok/s` | `806.4 tok/s` | `832.6 tok/s` | `95.35%` |
-| **Wave 15 (`v1.8.0` · `MGQ4v4-GPTQ`)** | **Block-512 RHT + Per-Channel `209.1 TFLOPS` NAX + Apple AMX Block-128 Hessian GPTQ (`16.20 GiB`)** | 🏆 **`3,071 tok/s`** | 🏆 **`430.47 tok/s`** | 🏆 **`1,261.7 tok/s`** | 🏆 **`1,453.4 tok/s`** | 🏆 **`97.42%`** (`32/32`) |
-| **Wave 15 (`v1.8.0` · `MGQ8`)** | **Pure Native `W8A8` `RHT-512` (`27.84 GiB` · 1-to-1 BF16 Quality, Sub-100ms `C=8`!)** | 🏆 **`3,049 tok/s`** | 🏆 **`303.33 tok/s`** | 🏆 **`1,047.7 tok/s`** | 🏆 **`1,220.6 tok/s`** | 🏆 **`99.93%`** (`32/32`) |
+| **Wave 15 (`v1.8.0` · `MGQ4v4-GPTQ` v1)** | Block-512 RHT + Per-Channel `209.1 TFLOPS` NAX + AMX Block-128 GPTQ (`16.20 GiB`) | `3,071 tok/s` | `430.47 tok/s` | `1,261.7 tok/s` | `1,453.4 tok/s` | `97.42%` (`32/32`) |
+| **Wave 16 (`v1.9.0` · `MGQ4v4-GPTQ` v2-E2E)** | **Dual-Stream QEP + Babai `actorder` + SwiGLU Smooth/Perm + 2-Sweep CD + E2E Logit-KL (`16.20 GiB`)** | 🏆 **`3,071 tok/s`** | 🏆 **`430.47 tok/s`** | 🏆 **`1,261.7 tok/s`** | 🏆 **`1,453.4 tok/s`** | 🏆 **`98.19%`** (`31/32`) |
+| **Wave 15–16 (`MGQ8`)** | **Pure Native `W8A8` `RHT-512` (`27.84 GiB` · 1-to-1 BF16 Quality, Sub-100ms `C=8`!)** | 🏆 **`3,049 tok/s`** | 🏆 **`303.33 tok/s`** | 🏆 **`1,047.7 tok/s`** | 🏆 **`1,220.6 tok/s`** | 🏆 **`99.93%`** (`32/32`) |
 
 ---
 
@@ -107,10 +109,10 @@ make -j
 
 ### 2. Download Pre-Built Quants from Hugging Face (Recommended — Zero Quantization Needed!)
 
-Pre-built, SHA-256 verified **`MGQ4v4-GPTQ`** (`16.20 GiB`, `97.42%` Fidelity), **`MGQ8`** (`27.84 GiB`, `99.93%` 1-to-1 BF16), and **`DFlash-2`** drafter (`1.44 GiB`) + tokenizer are hosted at **[`artik777/Muse-Glimmer-1.5-30B-DERISKED-MGQ-M5-Ultra`](https://huggingface.co/artik777/Muse-Glimmer-1.5-30B-DERISKED-MGQ-M5-Ultra)**:
+Pre-built, SHA-256 verified **`MGQ4v4-GPTQ` v2-E2E** (`16.20 GiB`, `98.19%` Fidelity), **`MGQ8`** (`27.84 GiB`, `99.93%` 1-to-1 BF16), and **`DFlash-2`** drafter (`1.44 GiB`) + tokenizer are hosted at **[`artik777/Muse-Glimmer-1.5-30B-DERISKED-MGQ-M5-Ultra`](https://huggingface.co/artik777/Muse-Glimmer-1.5-30B-DERISKED-MGQ-M5-Ultra)**:
 
 ```bash
-# Fast path A: Download MGQ4v4-GPTQ (16.20 GiB, 97.42% Fidelity) + DFlash-2 drafter + tokenizer
+# Fast path A: Download MGQ4v4-GPTQ v2-E2E (16.20 GiB, 98.19% Fidelity) + DFlash-2 drafter + tokenizer
 hf download artik777/Muse-Glimmer-1.5-30B-DERISKED-MGQ-M5-Ultra \
   --include "*MGQ4v4*" "*.json" "*.jinja" "SHA256SUMS" --local-dir ~/models/Muse-Glimmer-MGQ
 

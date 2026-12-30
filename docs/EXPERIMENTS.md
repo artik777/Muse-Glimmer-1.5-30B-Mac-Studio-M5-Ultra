@@ -152,9 +152,26 @@ All experiments were run on the same **Apple Mac Studio M5 Ultra** (`36` CPU cor
       3. *64-row NAX tile padding in `encode_df_context_update` & `encode_df_context_update_batch` (`l_kv_bytes`):* Unpadded `stride_rows = tot` caused `64×64` NAX writes to overwrite neighboring drafter layers' K/V rows in `df_k_tmp`/`df_v_tmp` when `tot % 64 != 0`. Padding `stride_rows = ((tot + 63) / 64) * 64` fixed `C=8` `MGQ8` accept rate **`4.39×`** (`1.70 → 7.00/slot`), lifted `C=8` Code to **`1,453.4 tok/s`** (`MGQ4v4-GPTQ`) & **`1,220.6 tok/s`** (`MGQ8`), and restored exact `64/64` per-slot parity across `C=4` and `C=8`!
       4. *Negative Result — 8-Bit `assistant-MGQ8.bin` (`2.68 GiB`) vs 4-Bit `assistant-MGQ4v4.bin` (`1.44 GiB`):* On 512-token C17 code, `assistant-MGQ8` gave identical acceptance (`3.60` vs `3.62`) while adding `+1.69 ms` Draft GPU (`5.49` vs `3.80 ms`). Kept `assistant-MGQ4v4.bin` (`1.44 GiB`) as default drafter (while keeping full engine support for `assistant-MGQ8.bin`).
 
+16. **Wave 16 Findings (`v1.9.0` — `98.19%` Fidelity / `KL = 0.01822` in Pure `16.20 GiB` `4.000 bpw` via SOTA GPTQ v2 + End-to-End Logit-KL Scale/Norm Distillation, ZERO Speed Penalty):**
+    - **Per-Projection KL Ablation on `MGQ4v4-GPTQ` v1 (`KL = 0.02611`):**
+      - Swapping individual projections to W8 revealed that **`84.7%` of all KL error lives in SwiGLU MLP** (`MLP_Gate+Up` = `44.3%` → `0.01454`, `MLP_Down` = `40.4%` → `0.01557`), while `Q + AttnGate + O_proj` together accounted for only `~6%`.
+    - **SOTA Layer-Wise PTQ v2 (`tools/quantize_gptq.mm`, `40,960` real tokens = `80 × 512` > `2 × 19,968` full-rank Hessian, `55 min` on M5 Ultra AMX):**
+      - Combines 6 zero-inference-overhead 2024–2026 PTQ methods inside the exact same `16.20 GiB` `MGQ_I4_H512` layout:
+        1. **PrefixQuant Sink-Token Weighting:** keeps BOS (`200000`) in forward pass, masks BOS weight (`0.0` MLP / `0.05` Attn) + $p_{99}$ soft L2-norm capping.
+        2. **Dual-Stream `GlimmerEngine::collect_dual_layer_inputs` + Ridge-Centered QEP:** propagates both BF16 (`h_bf16`) and actual quantized `W4A8/W8A8 H512` Metal 4 NAX (`h_q`) sequentially through layers `0..51`, solving $W^*(\alpha) = W + \alpha (H_{\text{qep}}^{-1} C W^T)^T$ (`alpha=0.50` Attn/GU, `0.35` Down, row-shift clamped $\le 0.25\|W_r\|_2$) with exact per-row INT8 A8 simulation after RHT-512.
+        3. **Zero-Overhead SwiGLU Diagonal Smoothing (`s_up[i] /= d_i` — 100% free on `W_up` per-channel FP32 scale!, `W_down[:,i] *= d_i`)** with real W4A8 MSE grid search over $\alpha \in \{0.0, 0.35, 0.50, 0.65, 0.80\}$ + **SwiGLU Serpentine Inter-Block Permutation (`Π`)** across all 39 × 512 RHT blocks.
+        4. **Babai Single-Cholesky `actorder` GPTQ** (`1× dpotrf_`, zero inversion, 26-pt Hessian-diagonal MSE init scale).
+        5. **2-Sweep Blocked-BLAS (`B_CD = 512`) Asymmetric Hessian Coordinate Descent + Exact `O(K)` Optimal Scale Re-Solve (`U = Q @ H`, `s* = <b, q> / <u, q>`).**
+      - **Result:** Cut 32-prompt held-out FP64 KL **`-29.5%`** vs v1 (`0.02611 → 0.01840`, **`98.18%` Fidelity** — **`3.07×`** lower KL than RTN `0.05646`), passing `5 / 5 PASS` quality gates and `64/64` `T=0.8` parity at zero inference cost!
+    - **End-to-End Full-Vocab (`202,048`-class) Logit-KL Scale & RMSNorm Distillation (`tools/distill_e2e_kl.py`, `49,152` balanced tokens across FineWeb-Edu + WikiText-2 + Code + UltraChat + GSM8K, `~10 min` on M5 Ultra):**
+      - Freezes all `Q` integer grids, `embed_tokens`, and `lm_head`, optimizing only the `4.61M` continuous FP32 `W_sc` scales + BF16 RMSNorms via smooth-FP32 forward + `AdamW(eps=1e-4)` + per-sequence gradient clipping directly against exact `KL(P_BF16 || P_Q)`.
+      - **Result:** Cut 4,088-token balanced 5-domain validation KL **`-7.3%`** (`0.02165 → 0.02007`, with **prose/WikiText/code at `99.55%` Fidelity / `KL = 0.0045`**!) and pushed 32-prompt 10-domain held-out FP64 KL to **`KL = 0.01822` → `98.19%` Fidelity (`31/32` Top-1, `32/32` Top-5, `3.10×` lower KL than RTN, `+3.19` pp above FITQ2 `95.0%`)**, passing **`5 / 5 PASS`** quality gates and **`64/64` `T=0.8`** sampling parity with **zero speed penalty** (`3,071 tok/s` 8K Prefill, `430.5 tok/s` C=1, `1,261.7 tok/s` C=4, `1,453.4 tok/s` C=8)!
+    - **Negative Result Documented — Selective Boundary-Flip Discrete QAT-STE (`du` from `du=0`):**
+      - Initializing continuous offsets `du = 0` at already-rounded `Q_v2` integers creates a `±0.50` dead-zone wall: tiny steps (`rms(du) ~ 0.004`) flip `0%` of weights while larger steps (`lr_du >= 0.015`) perturb `20.7B` non-boundary weights simultaneously before boundary feedback arrives. Smooth-FP32 `W_sc` + `RMSNorm` distillation proved far cleaner and strictly monotonic on validation KL.
+
 ---
 
-## Future Directions (`v1.9+`)
+## Future Directions (`v2.0+`)
 
 - **Multi-Slot Prefix Tree (Radix KV Pool):** Persist multiple independent system-prompt / repository prefixes concurrently across agent sessions in `glimmer_server.py`.
 - **Full Vision Encoder (`ViT-G/14`) Metal 4 Port:** Enable native multimodal image/video inputs (`--image`) in `glimmer_metal` alongside text and DFlash-2.
