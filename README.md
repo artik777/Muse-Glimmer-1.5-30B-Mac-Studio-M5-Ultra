@@ -105,16 +105,29 @@ Measured on **32 held-out multi-domain prompts** across 10 unseen domains (C++ c
 make -j
 ```
 
-### 2. Download Weights (Blackfrost DERISKED + DFlash-2 Assistant)
+### 2. Download Pre-Built Quants from Hugging Face (Recommended — Zero Quantization Needed!)
+
+Pre-built, SHA-256 verified **`MGQ4v4-GPTQ`** (`16.20 GiB`, `97.42%` Fidelity), **`MGQ8`** (`27.84 GiB`, `99.93%` 1-to-1 BF16), and **`DFlash-2`** drafter (`1.44 GiB`) + tokenizer are hosted at **[`artik777/Muse-Glimmer-1.5-30B-DERISKED-MGQ-M5-Ultra`](https://huggingface.co/artik777/Muse-Glimmer-1.5-30B-DERISKED-MGQ-M5-Ultra)**:
+
+```bash
+# Fast path A: Download MGQ4v4-GPTQ (16.20 GiB, 97.42% Fidelity) + DFlash-2 drafter + tokenizer
+hf download artik777/Muse-Glimmer-1.5-30B-DERISKED-MGQ-M5-Ultra \
+  --include "*MGQ4v4*" "*.json" "*.jinja" "SHA256SUMS" --local-dir ~/models/Muse-Glimmer-MGQ
+
+# Fast path B: Download 1-to-1 BF16 MGQ8 (27.84 GiB, 99.93% Fidelity) + DFlash-2 drafter + tokenizer
+hf download artik777/Muse-Glimmer-1.5-30B-DERISKED-MGQ-M5-Ultra \
+  --include "*MGQ8.bin" "*assistant-MGQ4v4.bin" "*.json" "*.jinja" "SHA256SUMS" --local-dir ~/models/Muse-Glimmer-MGQ
+
+# Or download both profiles at once:
+hf download artik777/Muse-Glimmer-1.5-30B-DERISKED-MGQ-M5-Ultra --local-dir ~/models/Muse-Glimmer-MGQ
+```
+
+### 3. Or Quantize Locally from Blackfrost BF16 (`5.1 s` for `MGQ8` · `~11 min` AMX GPTQ for `MGQ4v4-GPTQ`)
 
 ```bash
 hf download Blackfrost-Research/Muse-Glimmer-1.5-30B-DERISKED --local-dir ~/models/Muse-Glimmer-1.5-30B-DERISKED
 hf download meta-models/Muse-Glimmer-1.5-30B-assistant       --local-dir ~/models/Muse-Glimmer-1.5-30B-assistant
-```
 
-### 3. Quantize to `MGQ8` (`5.1 s`, `99.93%` 1-to-1 BF16) and/or `MGQ4v4-GPTQ` (`97.42%`, Fastest Overall)
-
-```bash
 # Option A (5.1 s): 1-to-1 BF16 Quality MGQ8 (27.84 GiB, 99.93% Fidelity, 3,049 tok/s Prefill, 1,221 tok/s C=8!)
 ./build/quantize_mgq target    ~/models/Muse-Glimmer-1.5-30B-DERISKED  ~/models/Muse-Glimmer-1.5-30B-DERISKED-MGQ8.bin        --h512-w8
 ./build/quantize_mgq assistant ~/models/Muse-Glimmer-1.5-30B-assistant ~/models/Muse-Glimmer-1.5-30B-assistant-MGQ4v4.bin     --h512
@@ -157,5 +170,5 @@ make bench
 ## Documentation
 
 - [`ARCHITECTURE.md`](ARCHITECTURE.md) — Engine architecture, exact Muse-Glimmer-1.5 math specification, `MGQ4v4-GPTQ`/`MGQ8`/`MGQ4v3`/`MGQ4v2` layouts, RHT-512 + AMX GPTQ, and DFlash-2 pipeline
-- [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md) — Complete `Wave 0 → Wave 14` measurements, Metal 4.0/4.1 silicon micro-benchmarks, concurrency bug fixes, and negative results
+- [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md) — Complete `Wave 0 → Wave 15` measurements, FP64 QuantMark KL Fidelity study, Metal 4.0/4.1 silicon micro-benchmarks, concurrency bug fixes, and negative results
 - [`CREDITS.md`](CREDITS.md) — Model lineage, credits, and MIT licensing
