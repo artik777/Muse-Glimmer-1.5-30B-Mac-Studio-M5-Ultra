@@ -51,7 +51,7 @@ class GlimmerWorker:
     def __init__(self, bin_path, model_path, drafter_path, shader_dir, tokenizer_dir,
                  max_ctx, max_batch=8, batch_window_ms=15.0):
         self.tok = AutoTokenizer.from_pretrained(tokenizer_dir)
-        self.max_batch = max(1, min(8, int(max_batch)))
+        self.max_batch = max(1, min(64 if not drafter_path else 32, int(max_batch)))
         self.batch_window_s = max(0.0, float(batch_window_ms) / 1000.0)
 
         cmd = [bin_path, "--worker", "--model", model_path, "--shaders", shader_dir, "--ctx", str(max_ctx)]

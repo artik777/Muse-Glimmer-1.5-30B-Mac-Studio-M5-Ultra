@@ -697,7 +697,8 @@ static double quantize_i4_h512_qep_babai_cd(const std::vector<float>& W_rot,
 }
 
 static void quantize_i8_h512(const uint16_t* src, uint32_t N, uint32_t K,
-                             int8_t* dst_qs, float* dst_sc, int nthreads)
+                             int8_t* dst_qs, float* dst_sc, int nthreads,
+                             const std::vector<float>* col_scale = nullptr)
 {
     std::atomic<uint32_t> next_row{0};
     auto worker = [&]() {
@@ -708,7 +709,11 @@ static void quantize_i8_h512(const uint16_t* src, uint32_t N, uint32_t K,
             uint32_t r1 = std::min(r0 + 16u, N);
             for (uint32_t r = r0; r < r1; ++r) {
                 const uint16_t* row = src + (size_t)r * K;
-                for (uint32_t i = 0; i < K; ++i) rot[i] = bf16_to_f32(row[i]);
+                if (col_scale) {
+                    for (uint32_t i = 0; i < K; ++i) rot[i] = bf16_to_f32(row[i]) * (*col_scale)[i];
+                } else {
+                    for (uint32_t i = 0; i < K; ++i) rot[i] = bf16_to_f32(row[i]);
+                }
                 rht512_row(rot.data(), K);
                 float amax = 0.0f;
                 for (uint32_t i = 0; i < K; ++i) amax = std::max(amax, fabsf(rot[i]));
@@ -809,8 +814,146 @@ static std::vector<float> load_and_rotate_bf16(const uint16_t* src, uint32_t N, 
     return W;
 }
 
+// Zero-Overhead Gemma (1+w) Exact BF16 SmoothQuant Norm Folding for paired projections (Gate+Up or Q+AttnGate):
+//   w_new_bf = bf16((1 + w_old) / s - 1)
+//   s_eff    = (1 + w_old) / (1 + float(w_new_bf))   <-- 100% BIT-EXACT (ZERO BF16 folding drift!)
+// Evaluates actual W4A8 + RHT-512 output MSE on 192 non-sink tokens x 256 rows per projection!
+static std::vector<float> find_gemma_norm_smooth_scales(
+    const uint16_t* w_ln_bf16,
+    const uint16_t* W1_bf16, uint32_t N1,
+    const uint16_t* W2_bf16, uint32_t N2,
+    const std::vector<uint16_t>& X_q,
+    const std::vector<float>& w_tok,
+    uint32_t M, uint32_t K,
+    std::vector<uint16_t>& best_ln_out,
+    float& best_alpha_out)
+{
+    std::vector<double> s2(K, 0.0), s4(K, 0.0), w2(K, 0.0);
+    for (uint32_t r = 0; r < M; ++r) {
+        float wt = w_tok[r];
+        if (wt <= 0.0f) continue;
+        const uint16_t* row = X_q.data() + (size_t)r * K;
+        for (uint32_t k = 0; k < K; ++k) {
+            double v = bf16_to_f32(row[k]);
+            double v2 = v * v;
+            s2[k] += (double)wt * v2;
+            s4[k] += (double)wt * v2 * v2;
+        }
+    }
+    for (uint32_t r = 0; r < N1; ++r) {
+        const uint16_t* row = W1_bf16 + (size_t)r * K;
+        for (uint32_t k = 0; k < K; ++k) { double v = bf16_to_f32(row[k]); w2[k] += v * v; }
+    }
+    for (uint32_t r = 0; r < N2; ++r) {
+        const uint16_t* row = W2_bf16 + (size_t)r * K;
+        for (uint32_t k = 0; k < K; ++k) { double v = bf16_to_f32(row[k]); w2[k] += v * v; }
+    }
+    std::vector<float> a2(K), a4(K), rw(K);
+    for (uint32_t k = 0; k < K; ++k) {
+        a2[k] = (float)std::sqrt(std::max(s2[k], 1e-12));
+        a4[k] = (float)std::pow(std::max(s4[k], 1e-24), 0.25);
+        rw[k] = (float)std::sqrt(std::max(w2[k] / (double)(N1 + N2), 1e-12));
+    }
+
+    constexpr uint32_t M_SUB = 192u, N_SUB = 256u;
+    std::vector<uint32_t> sub_rows;
+    sub_rows.reserve(M_SUB);
+    for (uint32_t i = 0; i < M_SUB; ++i) {
+        uint32_t r = (uint32_t)((uint64_t)i * M / M_SUB);
+        if (w_tok[r] <= 0.0f && r + 1 < M) ++r;
+        sub_rows.push_back(r);
+    }
+    std::vector<float> Xsub((size_t)M_SUB * K), Wsub((size_t)(2 * N_SUB) * K), Yref((size_t)M_SUB * (2 * N_SUB));
+    for (uint32_t i = 0; i < M_SUB; ++i) {
+        const uint16_t* src = X_q.data() + (size_t)sub_rows[i] * K;
+        for (uint32_t k = 0; k < K; ++k) Xsub[(size_t)i * K + k] = bf16_to_f32(src[k]);
+    }
+    for (uint32_t r = 0; r < N_SUB; ++r) {
+        uint32_t r1 = (uint32_t)((uint64_t)r * N1 / N_SUB);
+        uint32_t r2 = (uint32_t)((uint64_t)r * N2 / N_SUB);
+        const uint16_t* s1 = W1_bf16 + (size_t)r1 * K;
+        const uint16_t* s2p = W2_bf16 + (size_t)r2 * K;
+        for (uint32_t k = 0; k < K; ++k) {
+            Wsub[(size_t)r * K + k] = bf16_to_f32(s1[k]);
+            Wsub[(size_t)(N_SUB + r) * K + k] = bf16_to_f32(s2p[k]);
+        }
+    }
+    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, (int)M_SUB, (int)(2 * N_SUB), (int)K,
+                1.0f, Xsub.data(), (int)K, Wsub.data(), (int)K, 0.0f, Yref.data(), (int)(2 * N_SUB));
+
+    struct Cand { float alpha; int p; };
+    Cand cands[] = {{0.0f, 2}, {0.15f, 2}, {0.25f, 2}, {0.35f, 2}, {0.45f, 2}, {0.25f, 4}};
+    double best_mse = 1e30;
+    std::vector<float> best_s(K, 1.0f);
+    best_ln_out.assign(w_ln_bf16, w_ln_bf16 + K);
+    best_alpha_out = 0.0f;
+
+    std::vector<float> Xq_t((size_t)M_SUB * K), Wq_t((size_t)(2 * N_SUB) * K), Yq((size_t)M_SUB * (2 * N_SUB));
+    for (auto cd : cands) {
+        std::vector<float> s_eff(K, 1.0f);
+        std::vector<uint16_t> ln_cand(w_ln_bf16, w_ln_bf16 + K);
+        if (cd.alpha > 0.0f) {
+            const auto& av = (cd.p == 4) ? a4 : a2;
+            std::vector<float> s_raw(K, 1.0f);
+            double log_sum = 0.0;
+            for (uint32_t k = 0; k < K; ++k) {
+                float val = std::pow(av[k], cd.alpha) / (std::pow(rw[k], 1.0f - cd.alpha) + 1e-6f);
+                s_raw[k] = std::clamp(val, 0.50f, 2.0f);
+                log_sum += std::log((double)s_raw[k]);
+            }
+            float inv_gm = (float)std::exp(-log_sum / K);
+            for (uint32_t k = 0; k < K; ++k) {
+                float sk = std::clamp(s_raw[k] * inv_gm, 0.50f, 2.0f);
+                float g_old = 1.0f + bf16_to_f32(w_ln_bf16[k]);
+                if (fabsf(g_old) < 1e-3f) {
+                    s_eff[k] = 1.0f;
+                    ln_cand[k] = w_ln_bf16[k];
+                } else {
+                    uint16_t wn = f32_to_bf16((g_old / sk) - 1.0f);
+                    float g_new = 1.0f + bf16_to_f32(wn);
+                    if (fabsf(g_new) < 1e-3f) {
+                        s_eff[k] = 1.0f;
+                        ln_cand[k] = w_ln_bf16[k];
+                    } else {
+                        ln_cand[k] = wn;
+                        s_eff[k] = g_old / g_new;
+                    }
+                }
+            }
+        }
+        for (uint32_t i = 0; i < M_SUB; ++i) {
+            float* dst = Xq_t.data() + (size_t)i * K;
+            const float* src = Xsub.data() + (size_t)i * K;
+            for (uint32_t k = 0; k < K; ++k) dst[k] = src[k] / s_eff[k];
+            rht512_row(dst, K);
+            fake_quant_i8_row(dst, K);
+        }
+        for (uint32_t r = 0; r < 2 * N_SUB; ++r) {
+            float* dst = Wq_t.data() + (size_t)r * K;
+            const float* src = Wsub.data() + (size_t)r * K;
+            for (uint32_t k = 0; k < K; ++k) dst[k] = src[k] * s_eff[k];
+            rht512_row(dst, K);
+            float am = 0.0f; for (uint32_t k = 0; k < K; ++k) am = std::max(am, fabsf(dst[k]));
+            float sc = (am > 1e-12f) ? (am * 0.80f / 7.5f) : 0.0f;
+            float inv = (sc > 1e-12f) ? (1.0f / sc) : 0.0f;
+            for (uint32_t k = 0; k < K; ++k) dst[k] = (float)std::clamp((int)std::lrintf(dst[k] * inv), -8, 7) * sc;
+        }
+        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, (int)M_SUB, (int)(2 * N_SUB), (int)K,
+                    1.0f, Xq_t.data(), (int)K, Wq_t.data(), (int)K, 0.0f, Yq.data(), (int)(2 * N_SUB));
+        double mse = 0.0;
+        for (size_t i = 0; i < Yref.size(); ++i) { double diff = (double)Yref[i] - Yq[i]; mse += diff * diff; }
+        if (mse < best_mse) {
+            best_mse = mse;
+            best_s = std::move(s_eff);
+            best_ln_out = std::move(ln_cand);
+            best_alpha_out = cd.alpha;
+        }
+    }
+    return best_s;
+}
+
 // Fast grid search for SwiGLU down_proj diagonal scaling d_i = clip(a_i^(p)^alpha / rms_w^0.5, 0.1, 10.0)
-// Evaluates actual RTN W4A8 + RHT-512 output MSE on 256 non-sink rows!
+// Evaluates actual RTN W4A8 + RHT-512 output MSE on 192 non-sink rows!
 static std::vector<float> find_swiglu_down_scales(const uint16_t* W_down_bf16,
                                                   const std::vector<uint16_t>& X_down_q,
                                                   const std::vector<float>& w_tok,
@@ -867,7 +1010,7 @@ static std::vector<float> find_swiglu_down_scales(const uint16_t* W_down_bf16,
                 1.0f, Xsub.data(), (int)K, Wsub.data(), (int)K, 0.0f, Yref.data(), (int)N_SUB);
 
     struct Cand { float alpha; int p; };
-    Cand cands[] = {{0.0f, 2}, {0.35f, 2}, {0.50f, 2}, {0.65f, 2}, {0.80f, 2}, {0.65f, 4}};
+    Cand cands[] = {{0.0f, 2}, {0.35f, 2}, {0.50f, 2}, {0.65f, 2}, {0.80f, 2}, {0.95f, 2}, {0.65f, 4}, {0.80f, 4}};
     double best_mse = 1e30;
     std::vector<float> best_d(K, 1.0f);
     best_alpha_out = 0.0f; best_p_out = 2;
@@ -955,8 +1098,9 @@ int main(int argc, char** argv) {
     std::string out_path = argv[4];
     double alpha_qep_attn = 0.50;
     double alpha_qep_down = 0.35;
-    int cd_sweeps = 2;
+    int cd_sweeps = 4;
     bool use_swiglu_opt = true;
+    bool use_norm_opt = true;
     std::unordered_set<std::string> w8_mask;
     for (int i = 5; i < argc; ++i) {
         std::string a = argv[i];
@@ -967,6 +1111,8 @@ int main(int argc, char** argv) {
             cd_sweeps = std::stoi(argv[++i]);
         } else if (a == "--no-swiglu-opt") {
             use_swiglu_opt = false;
+        } else if (a == "--no-norm-opt") {
+            use_norm_opt = false;
         } else if (a == "--w8-mask" && i + 1 < argc) {
             std::ifstream mf(argv[++i]);
             if (!mf) { fprintf(stderr, "Cannot open w8 mask %s\n", argv[i]); return 1; }
@@ -1001,8 +1147,8 @@ int main(int argc, char** argv) {
     }
     size_t tot_cal = 0;
     for (auto& s : cal_seqs) tot_cal += s.size();
-    printf("[gptq v2] Loaded %zu seqs (%zu tokens) | QEP(attn/gu=%.2f, down=%.2f) | CD=%d | SwiGLU-Opt=%d | W8-Mask=%zu | threads=%d\n",
-           cal_seqs.size(), tot_cal, alpha_qep_attn, alpha_qep_down, cd_sweeps, (int)use_swiglu_opt, w8_mask.size(), nthreads);
+    printf("[gptq v3] Loaded %zu seqs (%zu tokens) | QEP(attn/gu=%.2f, down=%.2f) | CD=%d | NormOpt=%d | SwiGLU-Opt=%d | W8-Mask=%zu | threads=%d\n",
+           cal_seqs.size(), tot_cal, alpha_qep_attn, alpha_qep_down, cd_sweeps, (int)use_norm_opt, (int)use_swiglu_opt, w8_mask.size(), nthreads);
 
     mg::SafetensorsStore store;
     store.load_dir(src_dir);
@@ -1018,13 +1164,13 @@ int main(int argc, char** argv) {
         return {(uint32_t)qr.dtype, qr.rows, qr.cols, qr.data.data(), qr.scales.data()};
     };
 
-    auto quant_w8 = [&](const std::string& name) {
+    auto quant_w8 = [&](const std::string& name, const std::vector<float>* col_scale = nullptr) {
         const auto& ti = store.get(name);
         uint32_t N = (uint32_t)ti.shape[0], K = (uint32_t)ti.shape[1];
         QuantResult qr{};
         qr.dtype = mg::MGQ_I8_H512; qr.rows = N; qr.cols = K;
         qr.data.resize((size_t)N * K); qr.scales.resize(N);
-        quantize_i8_h512((const uint16_t*)ti.ptr, N, K, (int8_t*)qr.data.data(), qr.scales.data(), nthreads);
+        quantize_i8_h512((const uint16_t*)ti.ptr, N, K, (int8_t*)qr.data.data(), qr.scales.data(), nthreads, col_scale);
         results[name] = std::move(qr);
     };
 
@@ -1040,11 +1186,37 @@ int main(int argc, char** argv) {
     };
 
     double lq_last = 0, lg_last = 0, lo_last = 0, lmg_last = 0, lmu_last = 0;
+    float a_ln_attn = 0.0f, a_ln_ffn = 0.0f;
     std::chrono::steady_clock::time_point tl0;
+
+    auto scale_activations_inplace = [&](std::vector<uint16_t>& x_bf_work, std::vector<uint16_t>& x_q,
+                                         const std::vector<float>& s_eff, uint32_t M, uint32_t K) {
+        std::atomic<uint32_t> next_r{0};
+        std::vector<std::thread> ths;
+        for (int t = 0; t < nthreads; ++t) {
+            ths.emplace_back([&]() {
+                while (true) {
+                    uint32_t r0 = next_r.fetch_add(32, std::memory_order_relaxed);
+                    if (r0 >= M) break;
+                    uint32_t r1 = std::min(r0 + 32u, M);
+                    for (uint32_t r = r0; r < r1; ++r) {
+                        uint16_t* rb = x_bf_work.data() + (size_t)r * K;
+                        uint16_t* rq = x_q.data()       + (size_t)r * K;
+                        for (uint32_t j = 0; j < K; ++j) {
+                            float inv_s = 1.0f / s_eff[j];
+                            rb[j] = f32_to_bf16(bf16_to_f32(rb[j]) * inv_s);
+                            rq[j] = f32_to_bf16(bf16_to_f32(rq[j]) * inv_s);
+                        }
+                    }
+                }
+            });
+        }
+        for (auto& th : ths) th.join();
+    };
 
     mg::GlimmerEngine::DualLayerCalibCallbacks hooks;
 
-    hooks.on_attn_qkv = [&](uint32_t l, const std::vector<uint16_t>& x_bf, const std::vector<uint16_t>& x_q,
+    hooks.on_attn_qkv = [&](uint32_t l, const std::vector<uint16_t>& x_bf, std::vector<uint16_t>& x_q,
                             uint32_t M,
                             mg::GlimmerEngine::QuantTensorSlice& q_out,
                             mg::GlimmerEngine::QuantTensorSlice& g_out,
@@ -1055,28 +1227,49 @@ int main(int argc, char** argv) {
         std::string nq = p + "self_attn.q_proj.weight";
         std::string ng = p + "self_attn.gate_proj.weight";
         bool q_w8 = is_w8(nq), g_w8 = is_w8(ng);
+        a_ln_attn = 0.0f;
+        std::vector<float> s_attn;
+        const std::vector<float>* sp = nullptr;
         if (q_w8 && g_w8) {
             quant_w8(nq); quant_w8(ng);
             lq_last = 0.0; lg_last = 0.0;
         } else {
+            std::vector<uint16_t> x_bf_work = x_bf;
+            if (use_norm_opt) {
+                auto wt_raw = compute_sink_weights(x_q, M, MG_HIDDEN, seq_lens, 0.05f, nthreads);
+                std::string nln = p + "input_layernorm.weight";
+                const auto& tln = store.get(nln);
+                const auto& tq = store.get(nq);
+                const auto& tg = store.get(ng);
+                std::vector<uint16_t> ln_new;
+                s_attn = find_gemma_norm_smooth_scales((const uint16_t*)tln.ptr,
+                                                       (const uint16_t*)tq.ptr, MG_Q_DIM,
+                                                       (const uint16_t*)tg.ptr, MG_Q_DIM,
+                                                       x_q, wt_raw, M, MG_HIDDEN, ln_new, a_ln_attn);
+                if (a_ln_attn > 0.0f) {
+                    bf16_overrides[nln] = std::move(ln_new);
+                    scale_activations_inplace(x_bf_work, x_q, s_attn, M, MG_HIDDEN);
+                    sp = &s_attn;
+                }
+            }
             auto wt = compute_sink_weights(x_q, M, MG_HIDDEN, seq_lens, 0.05f, nthreads);
-            auto gm = compute_streaming_grams(x_bf, x_q, wt, M, MG_HIDDEN, nthreads);
+            auto gm = compute_streaming_grams(x_bf_work, x_q, wt, M, MG_HIDDEN, nthreads);
             auto sv = prepare_solver(gm, MG_HIDDEN, 0.01, 0.03);
-            if (q_w8) { quant_w8(nq); lq_last = 0.0; }
+            if (q_w8) { quant_w8(nq, sp); lq_last = 0.0; }
             else {
                 const auto& tq = store.get(nq);
-                auto Wq = load_and_rotate_bf16((const uint16_t*)tq.ptr, MG_Q_DIM, MG_HIDDEN, nullptr, nullptr, nthreads);
+                auto Wq = load_and_rotate_bf16((const uint16_t*)tq.ptr, MG_Q_DIM, MG_HIDDEN, sp, nullptr, nthreads);
                 lq_last = quant_w4_solver(nq, Wq, MG_Q_DIM, MG_HIDDEN, gm, sv, alpha_qep_attn);
             }
-            if (g_w8) { quant_w8(ng); lg_last = 0.0; }
+            if (g_w8) { quant_w8(ng, sp); lg_last = 0.0; }
             else {
                 const auto& tg = store.get(ng);
-                auto Wg = load_and_rotate_bf16((const uint16_t*)tg.ptr, MG_Q_DIM, MG_HIDDEN, nullptr, nullptr, nthreads);
+                auto Wg = load_and_rotate_bf16((const uint16_t*)tg.ptr, MG_Q_DIM, MG_HIDDEN, sp, nullptr, nthreads);
                 lg_last = quant_w4_solver(ng, Wg, MG_Q_DIM, MG_HIDDEN, gm, sv, alpha_qep_attn);
             }
         }
-        quant_w8(p + "self_attn.k_proj.weight");
-        quant_w8(p + "self_attn.v_proj.weight");
+        quant_w8(p + "self_attn.k_proj.weight", sp);
+        quant_w8(p + "self_attn.v_proj.weight", sp);
 
         q_out = make_slice(nq);
         g_out = make_slice(ng);
@@ -1110,23 +1303,44 @@ int main(int argc, char** argv) {
         std::string nmg = p + "mlp.gate_proj.weight";
         std::string nmu = p + "mlp.up_proj.weight";
         bool mg_w8 = is_w8(nmg), mu_w8 = is_w8(nmu);
+        a_ln_ffn = 0.0f;
+        std::vector<float> s_ffn;
+        const std::vector<float>* sp = nullptr;
         if (mg_w8 && mu_w8) {
             quant_w8(nmg); quant_w8(nmu);
             lmg_last = 0.0; lmu_last = 0.0;
         } else {
+            std::vector<uint16_t> x_bf_work = x_bf;
+            if (use_norm_opt) {
+                auto wt_raw = compute_sink_weights(x_q, M, MG_HIDDEN, seq_lens, 0.0f, nthreads);
+                std::string nln = p + "pre_feedforward_layernorm.weight";
+                const auto& tln = store.get(nln);
+                const auto& tmg = store.get(nmg);
+                const auto& tmu = store.get(nmu);
+                std::vector<uint16_t> ln_new;
+                s_ffn = find_gemma_norm_smooth_scales((const uint16_t*)tln.ptr,
+                                                      (const uint16_t*)tmg.ptr, MG_INTERMEDIATE,
+                                                      (const uint16_t*)tmu.ptr, MG_INTERMEDIATE,
+                                                      x_q, wt_raw, M, MG_HIDDEN, ln_new, a_ln_ffn);
+                if (a_ln_ffn > 0.0f) {
+                    bf16_overrides[nln] = std::move(ln_new);
+                    scale_activations_inplace(x_bf_work, x_q, s_ffn, M, MG_HIDDEN);
+                    sp = &s_ffn;
+                }
+            }
             auto wt = compute_sink_weights(x_q, M, MG_HIDDEN, seq_lens, 0.0f, nthreads);
-            auto gm = compute_streaming_grams(x_bf, x_q, wt, M, MG_HIDDEN, nthreads);
+            auto gm = compute_streaming_grams(x_bf_work, x_q, wt, M, MG_HIDDEN, nthreads);
             auto sv = prepare_solver(gm, MG_HIDDEN, 0.01, 0.03);
-            if (mg_w8) { quant_w8(nmg); lmg_last = 0.0; }
+            if (mg_w8) { quant_w8(nmg, sp); lmg_last = 0.0; }
             else {
                 const auto& tmg = store.get(nmg);
-                auto Wmg = load_and_rotate_bf16((const uint16_t*)tmg.ptr, MG_INTERMEDIATE, MG_HIDDEN, nullptr, nullptr, nthreads);
+                auto Wmg = load_and_rotate_bf16((const uint16_t*)tmg.ptr, MG_INTERMEDIATE, MG_HIDDEN, sp, nullptr, nthreads);
                 lmg_last = quant_w4_solver(nmg, Wmg, MG_INTERMEDIATE, MG_HIDDEN, gm, sv, alpha_qep_attn);
             }
-            if (mu_w8) { quant_w8(nmu); lmu_last = 0.0; }
+            if (mu_w8) { quant_w8(nmu, sp); lmu_last = 0.0; }
             else {
                 const auto& tmu = store.get(nmu);
-                auto Wmu = load_and_rotate_bf16((const uint16_t*)tmu.ptr, MG_INTERMEDIATE, MG_HIDDEN, nullptr, nullptr, nthreads);
+                auto Wmu = load_and_rotate_bf16((const uint16_t*)tmu.ptr, MG_INTERMEDIATE, MG_HIDDEN, sp, nullptr, nthreads);
                 lmu_last = quant_w4_solver(nmu, Wmu, MG_INTERMEDIATE, MG_HIDDEN, gm, sv, alpha_qep_attn);
             }
         }
@@ -1256,8 +1470,8 @@ int main(int argc, char** argv) {
         md_out = make_slice(p + "mlp.down_proj.weight");
 
         double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - tl0).count();
-        printf("[gptq v2 L%02u] %.1fs | swiglu(a=%.2f,p=%d) | rel_loss: q=%.4f g=%.4f o=%.4f mg=%.4f mu=%.4f md=%.4f\n",
-               l, dt, chosen_a, chosen_p, lq_last, lg_last, lo_last, lmg_last, lmu_last, lmd);
+        printf("[gptq v3 L%02u] %.1fs | norm(a=%.2f,f=%.2f) swiglu(a=%.2f,p=%d) | rel_loss: q=%.4f g=%.4f o=%.4f mg=%.4f mu=%.4f md=%.4f\n",
+               l, dt, a_ln_attn, a_ln_ffn, chosen_a, chosen_p, lq_last, lg_last, lo_last, lmg_last, lmu_last, lmd);
         fflush(stdout);
     };
 

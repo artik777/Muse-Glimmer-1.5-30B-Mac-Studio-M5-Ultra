@@ -84,7 +84,7 @@ public:
     struct DualLayerCalibCallbacks {
         std::function<void(uint32_t layer,
                            const std::vector<uint16_t>& x_bf16,
-                           const std::vector<uint16_t>& x_q,
+                           std::vector<uint16_t>& x_q,
                            uint32_t tot_rows,
                            QuantTensorSlice& q_out,
                            QuantTensorSlice& g_out,

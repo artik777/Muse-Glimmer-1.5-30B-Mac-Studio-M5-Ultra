@@ -1313,7 +1313,8 @@ void mg_df_tree_build(
 {
     constexpr uint K_BR = 8u;
     const uint raw_mn = a.max_nodes & 0xFFFFu;
-    const uint max_n = (raw_mn == 32u) ? 32u : 16u;
+    const bool always_wide32 = ((raw_mn & 0x100u) != 0u);
+    const uint max_n = ((raw_mn & 0xFFu) == 32u) ? 32u : 16u;
     const float sample_t = float(a.max_nodes >> 16) * 0.01f;
 
     threadgroup float ah_tg[256];
@@ -1398,7 +1399,20 @@ void mg_df_tree_build(
             cum *= c_p1[e];
             e_chain += cum;
         }
-        if (sample_t > 0.0f) {
+        if (always_wide32) {
+            // Always-On 32-Node Best-First Tree (Zero-Bubble GPU-Pipelined! Ideal for W8A8/MGQ8 where M=32 is nearly free!)
+            n_out = 32u;
+            use_branch_tree = 1u;
+            if (sample_t > 0.0f) {
+                branch_inv_t = 1.0f / max(sample_t, 0.5f);
+            } else if (e_chain >= 6.0f) {
+                branch_inv_t = 1.0f;
+            } else if (e_chain >= 3.5f) {
+                branch_inv_t = 0.85f;
+            } else {
+                branch_inv_t = 0.60f;
+            }
+        } else if (sample_t > 0.0f) {
             // Exact sampling mode: build optimal Best-First branching tree matched to sampling temperature T!
             // Keep greedy chain only when near-deterministic (e_chain >= 10.0)
             if (e_chain >= 10.0f) {
@@ -1578,11 +1592,11 @@ void mg_compact_df_taps(
     }
 }
 
-// 13. Gather winning tap rows from up to 8 concurrent slots into a single dense [tot_rows, 5*MG_HIDDEN] buffer
-//     so df_fc + hidden_norm + 5x K/V execute in ONE batched pass (cuts C=4/C=8 Draft+Ctx CB by ~6-14 ms!)
+// 13. Gather winning tap rows from up to 32 concurrent slots into a single dense [tot_rows, 5*MG_HIDDEN] buffer
+//     so df_fc + hidden_norm + 5x K/V execute in ONE batched pass!
 struct DfGatherArgs {
     uint tot_rows;
-    uint src_row[128]; // global source row index inside df_taps [C*16, 5*MG_HIDDEN]
+    uint src_row[512]; // global source row index inside df_taps [C*16, 5*MG_HIDDEN]
 };
 
 [[kernel, max_total_threads_per_threadgroup(256)]]
