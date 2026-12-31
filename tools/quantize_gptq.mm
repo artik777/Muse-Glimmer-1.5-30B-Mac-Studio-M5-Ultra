@@ -873,6 +873,8 @@ static std::vector<float> load_and_rotate_bf16(const uint16_t* src, uint32_t N, 
 //   w_new_bf = bf16((1 + w_old) / s - 1)
 //   s_eff    = (1 + w_old) / (1 + float(w_new_bf))   <-- 100% BIT-EXACT (ZERO BF16 folding drift!)
 // Evaluates actual W4A8 + RHT-512 output MSE on 192 non-sink tokens x 256 rows per projection!
+static float g_norm_cap = 1.0f;
+static bool g_norm_attn = true, g_norm_ffn = true;
 static std::vector<float> find_gemma_norm_smooth_scales(
     const uint16_t* w_ln_bf16,
     const uint16_t* W1_bf16, uint32_t N1,
@@ -938,7 +940,7 @@ static std::vector<float> find_gemma_norm_smooth_scales(
                 1.0f, Xsub.data(), (int)K, Wsub.data(), (int)K, 0.0f, Yref.data(), (int)(2 * N_SUB));
 
     struct Cand { float alpha; int p; };
-    Cand cands[] = {{0.0f, 2}, {0.15f, 2}, {0.25f, 2}, {0.35f, 2}};
+    Cand cands[] = {{0.0f, 2}, {0.05f, 2}, {0.10f, 2}, {0.15f, 2}, {0.20f, 2}, {0.25f, 2}, {0.35f, 2}};
     double best_mse = 1e30;
     std::vector<float> best_s(K, 1.0f);
     best_ln_out.assign(w_ln_bf16, w_ln_bf16 + K);
@@ -946,6 +948,7 @@ static std::vector<float> find_gemma_norm_smooth_scales(
 
     std::vector<float> Xq_t((size_t)M_SUB * K), Wq_t((size_t)(2 * N_SUB) * K), Yq((size_t)M_SUB * (2 * N_SUB));
     for (auto cd : cands) {
+        if (cd.alpha > g_norm_cap + 1e-6f) continue;
         std::vector<float> s_eff(K, 1.0f);
         std::vector<uint16_t> ln_cand(w_ln_bf16, w_ln_bf16 + K);
         if (cd.alpha > 0.0f) {
@@ -1202,6 +1205,12 @@ int main(int argc, char** argv) {
             use_swiglu_opt = false;
         } else if (a == "--w8-normopt") {
             w8_normopt = true;
+        } else if (a == "--norm-cap" && i + 1 < argc) {
+            g_norm_cap = std::stof(argv[++i]);
+        } else if (a == "--norm-attn-only") {
+            g_norm_ffn = false;
+        } else if (a == "--norm-ffn-only") {
+            g_norm_attn = false;
         } else if (a == "--no-norm-opt") {
             use_norm_opt = false;
         } else if (a == "--w8-mask" && i + 1 < argc) {
@@ -1327,7 +1336,7 @@ int main(int argc, char** argv) {
             lq_last = 0.0; lg_last = 0.0;
         } else {
             std::vector<uint16_t> x_bf_work = x_bf;
-            if (use_norm_opt) {
+            if (use_norm_opt && g_norm_attn) {
                 auto wt_raw = compute_sink_weights(x_q, M, MG_HIDDEN, seq_lens, 0.05f, nthreads);
                 std::string nln = p + "input_layernorm.weight";
                 const auto& tln = store.get(nln);
@@ -1408,7 +1417,7 @@ int main(int argc, char** argv) {
             lmg_last = 0.0; lmu_last = 0.0;
         } else {
             std::vector<uint16_t> x_bf_work = x_bf;
-            if (use_norm_opt) {
+            if (use_norm_opt && g_norm_ffn) {
                 auto wt_raw = compute_sink_weights(x_q, M, MG_HIDDEN, seq_lens, 0.0f, nthreads);
                 std::string nln = p + "pre_feedforward_layernorm.weight";
                 const auto& tln = store.get(nln);
