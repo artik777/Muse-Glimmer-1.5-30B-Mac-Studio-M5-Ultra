@@ -860,7 +860,7 @@ void mg_rms_norm_gemma_i8_h512(
     am = simd_max(am);
     if (lane == 0u) part_am[sg] = am;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float rmax = (lane < 16u) ? part_am[lane] : 0.0f;
+    float rmax = (lane < nblk) ? part_am[lane] : 0.0f;
     rmax = simd_max(rmax);
     const float gsc = (rmax > 1e-8f) ? (rmax / 127.0f) : 1.0f;
     const float inv = (rmax > 1e-8f) ? (127.0f / rmax) : 0.0f;
@@ -928,7 +928,7 @@ void mg_rms_norm_bf16_i8_h512(
     am = simd_max(am);
     if (lane == 0u) part_am[sg] = am;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float rmax = (lane < 16u) ? part_am[lane] : 0.0f;
+    float rmax = (lane < nblk) ? part_am[lane] : 0.0f;
     rmax = simd_max(rmax);
     const float gsc = (rmax > 1e-8f) ? (rmax / 127.0f) : 1.0f;
     const float inv = (rmax > 1e-8f) ? (127.0f / rmax) : 0.0f;
@@ -975,7 +975,7 @@ void mg_post_norm_add_pre_norm_i8_h512(
     ss_u = simd_sum(ss_u);
     if (lane == 0u) part_u[sg] = ss_u;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float tot_u = (lane < 16u) ? part_u[lane] : 0.0f;
+    float tot_u = (lane < nblk) ? part_u[lane] : 0.0f;
     tot_u = simd_sum(tot_u);
     const float rstd_u = rsqrt(tot_u / float(a.D) + a.post_eps);
 
@@ -1003,7 +1003,7 @@ void mg_post_norm_add_pre_norm_i8_h512(
     ss_h = simd_sum(ss_h);
     if (lane == 0u) part_h[sg] = ss_h;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float tot_h = (lane < 16u) ? part_h[lane] : 0.0f;
+    float tot_h = (lane < nblk) ? part_h[lane] : 0.0f;
     tot_h = simd_sum(tot_h);
     const float rstd_h = rsqrt(tot_h / float(a.D) + a.eps);
 
@@ -1026,7 +1026,7 @@ void mg_post_norm_add_pre_norm_i8_h512(
     am = simd_max(am);
     if (lane == 0u) part_am[sg] = am;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float rmax = (lane < 16u) ? part_am[lane] : 0.0f;
+    float rmax = (lane < nblk) ? part_am[lane] : 0.0f;
     rmax = simd_max(rmax);
     const float gsc = (rmax > 1e-8f) ? (rmax / 127.0f) : 1.0f;
     const float inv = (rmax > 1e-8f) ? (127.0f / rmax) : 0.0f;
@@ -1079,7 +1079,7 @@ void mg_sk_reduce_post_add_pre_i8_h512(
     ss_u = simd_sum(ss_u);
     if (lane == 0u) part_u[sg] = ss_u;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float tot_u = (lane < 16u) ? part_u[lane] : 0.0f;
+    float tot_u = (lane < nblk) ? part_u[lane] : 0.0f;
     tot_u = simd_sum(tot_u);
     const float rstd_u = rsqrt(tot_u / float(a.D) + a.post_eps);
 
@@ -1107,7 +1107,7 @@ void mg_sk_reduce_post_add_pre_i8_h512(
     ss_h = simd_sum(ss_h);
     if (lane == 0u) part_h[sg] = ss_h;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float tot_h = (lane < 16u) ? part_h[lane] : 0.0f;
+    float tot_h = (lane < nblk) ? part_h[lane] : 0.0f;
     tot_h = simd_sum(tot_h);
     const float rstd_h = rsqrt(tot_h / float(a.D) + a.eps);
 
@@ -1130,7 +1130,7 @@ void mg_sk_reduce_post_add_pre_i8_h512(
     am = simd_max(am);
     if (lane == 0u) part_am[sg] = am;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float rmax = (lane < 16u) ? part_am[lane] : 0.0f;
+    float rmax = (lane < nblk) ? part_am[lane] : 0.0f;
     rmax = simd_max(rmax);
     const float gsc = (rmax > 1e-8f) ? (rmax / 127.0f) : 1.0f;
     const float inv = (rmax > 1e-8f) ? (127.0f / rmax) : 0.0f;

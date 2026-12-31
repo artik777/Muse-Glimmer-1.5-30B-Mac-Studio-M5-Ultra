@@ -230,6 +230,12 @@ struct GlimmerEngine::Impl {
     id<MTLComputePipelineState> pso_sk_swiglu_rht512_p1 = nil;
     id<MTLComputePipelineState> pso_rht512_quant_i8_p2 = nil;
     id<MTLComputePipelineState> pso_quant_w8_to_w4_h512 = nil;
+    // Wave 22A: Fused Tile-Argmax LM Head
+    id<MTLComputePipelineState> pso_w8a8_h512_lm_argmax_128x64_sg4 = nil;
+    id<MTLComputePipelineState> pso_w8a8_h512_lm_argmax_64x64_sg2 = nil;
+    id<MTLComputePipelineState> pso_w8a8_h512_lm_argmax_32x64_sg2 = nil;
+    id<MTLComputePipelineState> pso_w8a8_h512_lm_argmax_16x64_sg2 = nil;
+    id<MTLComputePipelineState> pso_argmax_tiles_p2 = nil;
 
     // DFlash-2 pipelines
     id<MTLComputePipelineState> pso_df_tap = nil;
@@ -514,7 +520,7 @@ struct GlimmerEngine::Impl {
                         bool out_f32 = false)
     {
         static const int pf_mode = getenv("MG_PF_MODE") ? atoi(getenv("MG_PF_MODE")) : 0;
-        static const uint32_t pf_swiz = getenv("MG_PF_SWIZ") ? (uint32_t)std::max(1, atoi(getenv("MG_PF_SWIZ"))) : 1u;
+        static const uint32_t pf_swiz = getenv("MG_PF_SWIZ") ? (uint32_t)std::max(1, atoi(getenv("MG_PF_SWIZ"))) : 4u;
         const bool is_i8 = (W.dtype == MGQ_I8_H512);
         MgGemmArgs ga{M, N, K, pf_swiz};
         id<MTLComputePipelineState> pso = nil;
@@ -553,6 +559,51 @@ struct GlimmerEngine::Impl {
         [enc setBytes:&ga length:sizeof(ga) atIndex:5];
         [enc dispatchThreadgroups:MTLSizeMake((N + bn - 1u) / bn, (M + bm - 1u) / bm, 1)
             threadsPerThreadgroup:MTLSizeMake(tpg, 1, 1)];
+    }
+
+    // Wave 22A: Fused W8A8_H512 LM Head + Tile-Argmax (eliminates 1,241 MB/step FP32 logit DRAM on C=32 Swarm!)
+    void encode_h512_lm_argmax(id<MTLComputeCommandEncoder> enc,
+                               id<MTLBuffer> x_i8, NSUInteger x_off,
+                               id<MTLBuffer> x_sc, NSUInteger sc_off,
+                               id<MTLBuffer> scratch, // >= M * gridN * 8 bytes (e.g., buf_logits or buf_sk_part)
+                               id<MTLBuffer> out_tok,
+                               uint32_t M_real, uint32_t N, uint32_t K)
+    {
+        static const uint32_t lm_swiz = getenv("MG_LM_SWIZ") ? (uint32_t)std::max(1, atoi(getenv("MG_LM_SWIZ"))) : 4u;
+        constexpr uint32_t bn = 64u;
+        const uint32_t gridN = (N + bn - 1u) / bn;
+        uint32_t bm = 64u, tpg = 64u;
+        id<MTLComputePipelineState> pso = nil;
+        if (M_real >= 128u) {
+            pso = pso_w8a8_h512_lm_argmax_128x64_sg4; bm = 128u; tpg = 128u;
+        } else if (M_real >= 64u) {
+            pso = pso_w8a8_h512_lm_argmax_64x64_sg2; bm = 64u; tpg = 64u;
+        } else if (M_real > 16u) {
+            pso = pso_w8a8_h512_lm_argmax_32x64_sg2; bm = 32u; tpg = 64u;
+        } else {
+            pso = pso_w8a8_h512_lm_argmax_16x64_sg2; bm = 16u; tpg = 64u;
+        }
+        const NSUInteger idx_off = (((NSUInteger)M_real * gridN * sizeof(float)) + 255ULL) & ~255ULL;
+        MgGemmArgs ga{M_real, N, K, lm_swiz};
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:x_i8 offset:x_off atIndex:0];
+        [enc setBuffer:x_sc offset:sc_off atIndex:1];
+        [enc setBuffer:lm_head.buf offset:lm_head.offset atIndex:2];
+        [enc setBuffer:lm_head.buf offset:lm_head.sb_offset atIndex:3];
+        [enc setBuffer:scratch offset:0 atIndex:4];
+        [enc setBuffer:scratch offset:idx_off atIndex:5];
+        [enc setBytes:&ga length:sizeof(ga) atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(gridN, (M_real + bm - 1u) / bm, 1)
+            threadsPerThreadgroup:MTLSizeMake(tpg, 1, 1)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        uint32_t rg[2] = {M_real, gridN};
+        [enc setComputePipelineState:pso_argmax_tiles_p2];
+        [enc setBuffer:scratch offset:0 atIndex:0];
+        [enc setBuffer:scratch offset:idx_off atIndex:1];
+        [enc setBuffer:out_tok offset:0 atIndex:2];
+        [enc setBytes:rg length:sizeof(rg) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(M_real, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 
     // TRUE BATCHED DFlash-2 Context Update across all K active slots (up to C=32, 1 weight sweep for df_fc & 5x K/V!)
@@ -2540,6 +2591,11 @@ bool GlimmerEngine::init(const std::string& model_dir,
         impl_->pso_sk_swiglu_rht512_p1 = impl_->make_pso("mg_sk_swiglu_rht512_p1");
         impl_->pso_rht512_quant_i8_p2 = impl_->make_pso("mg_rht512_quant_i8_p2");
         impl_->pso_quant_w8_to_w4_h512 = impl_->make_pso("mg_quant_w8_to_w4_h512");
+        impl_->pso_w8a8_h512_lm_argmax_128x64_sg4 = impl_->make_pso("mg_w8a8_h512_lm_argmax_128x64_sg4");
+        impl_->pso_w8a8_h512_lm_argmax_64x64_sg2  = impl_->make_pso("mg_w8a8_h512_lm_argmax_64x64_sg2");
+        impl_->pso_w8a8_h512_lm_argmax_32x64_sg2  = impl_->make_pso("mg_w8a8_h512_lm_argmax_32x64_sg2");
+        impl_->pso_w8a8_h512_lm_argmax_16x64_sg2  = impl_->make_pso("mg_w8a8_h512_lm_argmax_16x64_sg2");
+        impl_->pso_argmax_tiles_p2                = impl_->make_pso("mg_argmax_tiles_p2");
         impl_->pso_df_tap         = impl_->make_pso("mg_df_tap");
         impl_->pso_df_block_embed = impl_->make_pso("mg_df_block_embed");
         impl_->pso_df_qk_rope_kv  = impl_->make_pso("mg_df_qk_norm_rope_kv");
@@ -4560,7 +4616,7 @@ std::vector<uint32_t> GlimmerEngine::generate_greedy(
                         [enc setBuffer:impl_->buf_act_sc offset:0 atIndex:5];
                         [enc setBytes:&na length:sizeof(na) atIndex:6];
                         [enc setBytes:&o_sk length:sizeof(o_sk) atIndex:7];
-                        [enc dispatchThreadgroups:MTLSizeMake(chunk, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+                        [enc dispatchThreadgroups:MTLSizeMake(chunk, 1, 1) threadsPerThreadgroup:MTLSizeMake(416, 1, 1)];
                         barrier();
                     } else {
                     if (use_w4a8 && !hybrid_od) {
@@ -4713,7 +4769,7 @@ std::vector<uint32_t> GlimmerEngine::generate_greedy(
                         [enc setBuffer:impl_->buf_act_sc offset:0 atIndex:5];
                         [enc setBytes:&na length:sizeof(na) atIndex:6];
                         [enc setBytes:&dsk length:sizeof(dsk) atIndex:7];
-                        [enc dispatchThreadgroups:MTLSizeMake(chunk, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+                        [enc dispatchThreadgroups:MTLSizeMake(chunk, 1, 1) threadsPerThreadgroup:MTLSizeMake(416, 1, 1)];
                         barrier();
                     } else {
                     if (use_w4a8 && !hybrid_od) {
@@ -4786,8 +4842,14 @@ std::vector<uint32_t> GlimmerEngine::generate_greedy(
                     }
                 }
 
-                // LM Head (M=16 or M=32: Native Hardware W8A8 SK=1 -> 3156 N-tiles = 40x 80 cores, 2x less partial DRAM!)
+                // LM Head (M=16 or M=32: Wave 22A Fused Tile-Argmax for greedy or Native Hardware W8A8 SK=1)
                 if (use_w4a8) {
+                    static const bool fuse_lm_am = !getenv("MG_FUSE_LM_ARGMAX") || atoi(getenv("MG_FUSE_LM_ARGMAX")) != 0;
+                    if (!do_sample && is_h512 && fuse_lm_am && impl_->lm_head.dtype == MGQ_I8_H512) {
+                        impl_->encode_h512_lm_argmax(enc, impl_->buf_xnorm, 0, impl_->buf_act_sc, 0,
+                                                     impl_->buf_sk_part, impl_->buf_out_tok,
+                                                     chunk, MG_VOCAB, MG_HIDDEN);
+                    } else {
                     MgGemmArgs la{chunk, MG_VOCAB, MG_HIDDEN, 1u};
                     impl_->encode_w4a8_sk_raw(enc, impl_->buf_xnorm, 0, impl_->buf_act_sc, 0, impl_->lm_head, 0, chunk, MG_VOCAB, MG_HIDDEN, 1u);
                     barrier();
@@ -4816,6 +4878,7 @@ std::vector<uint32_t> GlimmerEngine::generate_greedy(
                         [enc setBuffer:impl_->buf_out_tok offset:0 atIndex:1];
                         [enc setBytes:&la length:sizeof(la) atIndex:2];
                         [enc dispatchThreadgroups:MTLSizeMake(chunk, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
                     }
                 } else if (!is32) {
                     MgGemmArgs la{16u, MG_VOCAB, MG_HIDDEN, 2u};
@@ -5482,20 +5545,27 @@ std::vector<std::vector<uint32_t>> GlimmerEngine::generate_batch_greedy(
                     barrier();
                 }
 
-                // LM Head + Argmax on M_tot rows
-                if (use_direct_pf) {
-                    impl_->encode_h512_pf(enc, impl_->buf_xnorm, 0, impl_->buf_act_sc, 0, impl_->lm_head, impl_->buf_logits, 0, M_pad, MG_VOCAB, MG_HIDDEN, /*out_f32=*/true);
+                // LM Head + Argmax on M_tot rows (Wave 22A Fused Tile-Argmax!)
+                static const bool fuse_lm_pb = !getenv("MG_FUSE_LM_ARGMAX") || atoi(getenv("MG_FUSE_LM_ARGMAX")) != 0;
+                if (fuse_lm_pb && impl_->lm_head.dtype == MGQ_I8_H512) {
+                    impl_->encode_h512_lm_argmax(enc, impl_->buf_xnorm, 0, impl_->buf_act_sc, 0,
+                                                 impl_->buf_logits, impl_->buf_out_tok,
+                                                 M_tot, MG_VOCAB, MG_HIDDEN);
                 } else {
-                    impl_->encode_w4a8_sk_raw(enc, impl_->buf_xnorm, 0, impl_->buf_act_sc, 0, impl_->lm_head, 0, M_pad, MG_VOCAB, MG_HIDDEN, 1u, impl_->buf_logits);
-                }
-                barrier();
+                    if (use_direct_pf) {
+                        impl_->encode_h512_pf(enc, impl_->buf_xnorm, 0, impl_->buf_act_sc, 0, impl_->lm_head, impl_->buf_logits, 0, M_pad, MG_VOCAB, MG_HIDDEN, /*out_f32=*/true);
+                    } else {
+                        impl_->encode_w4a8_sk_raw(enc, impl_->buf_xnorm, 0, impl_->buf_act_sc, 0, impl_->lm_head, 0, M_pad, MG_VOCAB, MG_HIDDEN, 1u, impl_->buf_logits);
+                    }
+                    barrier();
 
-                MgSoftcapArgs sa{MG_VOCAB, M_tot, MG_OUT_MULT, MG_SOFTCAP};
-                [enc setComputePipelineState:impl_->pso_softcap_argmax];
-                [enc setBuffer:impl_->buf_logits offset:0 atIndex:0];
-                [enc setBuffer:impl_->buf_out_tok offset:0 atIndex:1];
-                [enc setBytes:&sa length:sizeof(sa) atIndex:2];
-                [enc dispatchThreadgroups:MTLSizeMake(M_tot, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    MgSoftcapArgs sa{MG_VOCAB, M_tot, MG_OUT_MULT, MG_SOFTCAP};
+                    [enc setComputePipelineState:impl_->pso_softcap_argmax];
+                    [enc setBuffer:impl_->buf_logits offset:0 atIndex:0];
+                    [enc setBuffer:impl_->buf_out_tok offset:0 atIndex:1];
+                    [enc setBytes:&sa length:sizeof(sa) atIndex:2];
+                    [enc dispatchThreadgroups:MTLSizeMake(M_tot, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
 
                 [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
                 if (cb.error) throw std::runtime_error(std::string("Plain batch CB error: ") + cb.error.localizedDescription.UTF8String);
@@ -6108,30 +6178,37 @@ std::vector<std::vector<uint32_t>> GlimmerEngine::generate_batch_greedy(
                 }
             }
 
-            // Batched LM_head + Argmax on ALL M_tot rows!
+            // Batched LM_head + Argmax on ALL M_tot rows (Wave 22A Fused Tile-Argmax!)
             {
-                if (batch_direct) {
-                    impl_->encode_h512_pf(enc, impl_->buf_xnorm, 0, impl_->buf_act_sc, 0, impl_->lm_head, impl_->buf_logits, 0, M_tot, MG_VOCAB, MG_HIDDEN, /*out_f32=*/true);
-                } else if (batch_w4a8) {
-                    impl_->encode_w4a8_sk_raw(enc, impl_->buf_xnorm, 0, impl_->buf_act_sc, 0, impl_->lm_head, 0, M_tot, MG_VOCAB, MG_HIDDEN, 1u, impl_->buf_logits);
+                static const bool fuse_lm_sw = !getenv("MG_FUSE_LM_ARGMAX") || atoi(getenv("MG_FUSE_LM_ARGMAX")) != 0;
+                if (batch_h512 && fuse_lm_sw && impl_->lm_head.dtype == MGQ_I8_H512) {
+                    impl_->encode_h512_lm_argmax(enc, impl_->buf_xnorm, 0, impl_->buf_act_sc, 0,
+                                                 impl_->buf_logits, impl_->buf_out_tok,
+                                                 M_tot, MG_VOCAB, MG_HIDDEN);
                 } else {
-                    MgGemmArgs la{M_pad, MG_VOCAB, MG_HIDDEN, 1u};
-                    [enc setComputePipelineState:(impl_->lm_head.dtype == MGQ_I8_G256 ? impl_->pso_i8_g256_nax_32x32_f32 : impl_->pso_i8_nax_32x32_f32)];
-                    [enc setBuffer:impl_->buf_xnorm offset:0 atIndex:0];
-                    [enc setBuffer:impl_->lm_head.buf offset:impl_->lm_head.offset atIndex:1];
-                    [enc setBuffer:impl_->lm_head.buf offset:impl_->lm_head.sb_offset atIndex:2];
-                    [enc setBuffer:impl_->buf_logits offset:0 atIndex:3];
-                    [enc setBytes:&la length:sizeof(la) atIndex:4];
-                    [enc dispatchThreadgroups:MTLSizeMake((MG_VOCAB + 31) / 32, M_pad / 32, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-                }
-                barrier();
+                    if (batch_direct) {
+                        impl_->encode_h512_pf(enc, impl_->buf_xnorm, 0, impl_->buf_act_sc, 0, impl_->lm_head, impl_->buf_logits, 0, M_tot, MG_VOCAB, MG_HIDDEN, /*out_f32=*/true);
+                    } else if (batch_w4a8) {
+                        impl_->encode_w4a8_sk_raw(enc, impl_->buf_xnorm, 0, impl_->buf_act_sc, 0, impl_->lm_head, 0, M_tot, MG_VOCAB, MG_HIDDEN, 1u, impl_->buf_logits);
+                    } else {
+                        MgGemmArgs la{M_pad, MG_VOCAB, MG_HIDDEN, 1u};
+                        [enc setComputePipelineState:(impl_->lm_head.dtype == MGQ_I8_G256 ? impl_->pso_i8_g256_nax_32x32_f32 : impl_->pso_i8_nax_32x32_f32)];
+                        [enc setBuffer:impl_->buf_xnorm offset:0 atIndex:0];
+                        [enc setBuffer:impl_->lm_head.buf offset:impl_->lm_head.offset atIndex:1];
+                        [enc setBuffer:impl_->lm_head.buf offset:impl_->lm_head.sb_offset atIndex:2];
+                        [enc setBuffer:impl_->buf_logits offset:0 atIndex:3];
+                        [enc setBytes:&la length:sizeof(la) atIndex:4];
+                        [enc dispatchThreadgroups:MTLSizeMake((MG_VOCAB + 31) / 32, M_pad / 32, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    }
+                    barrier();
 
-                MgSoftcapArgs sa{MG_VOCAB, M_tot, MG_OUT_MULT, MG_SOFTCAP};
-                [enc setComputePipelineState:impl_->pso_softcap_argmax];
-                [enc setBuffer:impl_->buf_logits offset:0 atIndex:0];
-                [enc setBuffer:impl_->buf_out_tok offset:0 atIndex:1];
-                [enc setBytes:&sa length:sizeof(sa) atIndex:2];
-                [enc dispatchThreadgroups:MTLSizeMake(M_tot, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    MgSoftcapArgs sa{MG_VOCAB, M_tot, MG_OUT_MULT, MG_SOFTCAP};
+                    [enc setComputePipelineState:impl_->pso_softcap_argmax];
+                    [enc setBuffer:impl_->buf_logits offset:0 atIndex:0];
+                    [enc setBuffer:impl_->buf_out_tok offset:0 atIndex:1];
+                    [enc setBytes:&sa length:sizeof(sa) atIndex:2];
+                    [enc dispatchThreadgroups:MTLSizeMake(M_tot, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
             }
 
             [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
