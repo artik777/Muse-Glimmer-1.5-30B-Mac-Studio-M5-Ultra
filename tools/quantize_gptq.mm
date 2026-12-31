@@ -1189,6 +1189,7 @@ int main(int argc, char** argv) {
     int cd_sweeps = 8;
     bool use_swiglu_opt = true;
     bool use_norm_opt = true;
+    bool w8_normopt = false;
     std::unordered_set<std::string> w8_mask;
     for (int i = 5; i < argc; ++i) {
         std::string a = argv[i];
@@ -1199,6 +1200,8 @@ int main(int argc, char** argv) {
             cd_sweeps = std::stoi(argv[++i]);
         } else if (a == "--no-swiglu-opt") {
             use_swiglu_opt = false;
+        } else if (a == "--w8-normopt") {
+            w8_normopt = true;
         } else if (a == "--no-norm-opt") {
             use_norm_opt = false;
         } else if (a == "--w8-mask" && i + 1 < argc) {
@@ -1319,7 +1322,7 @@ int main(int argc, char** argv) {
         a_ln_attn = 0.0f;
         std::vector<float> s_attn;
         const std::vector<float>* sp = nullptr;
-        if (q_w8 && g_w8) {
+        if (q_w8 && g_w8 && !w8_normopt) {
             quant_w8(nq); quant_w8(ng);
             lq_last = 0.0; lg_last = 0.0;
         } else {
@@ -1341,6 +1344,10 @@ int main(int argc, char** argv) {
                     sp = &s_attn;
                 }
             }
+            if (q_w8 && g_w8) {
+                quant_w8(nq, sp); quant_w8(ng, sp);
+                lq_last = 0.0; lg_last = 0.0;
+            } else {
             auto wt = compute_sink_weights(x_q, M, MG_HIDDEN, seq_lens, 0.05f, nthreads);
             auto gm = compute_streaming_grams(x_bf_work, x_q, wt, M, MG_HIDDEN, nthreads);
             auto sv = prepare_solver(gm, MG_HIDDEN, 0.01, 0.03);
@@ -1355,6 +1362,7 @@ int main(int argc, char** argv) {
                 const auto& tg = store.get(ng);
                 auto Wg = load_and_rotate_bf16((const uint16_t*)tg.ptr, MG_Q_DIM, MG_HIDDEN, sp, nullptr, nthreads);
                 lg_last = quant_w4_solver(ng, Wg, MG_Q_DIM, MG_HIDDEN, gm, sv, alpha_qep_attn);
+            }
             }
         }
         quant_w8(p + "self_attn.k_proj.weight", sp);
@@ -1395,7 +1403,7 @@ int main(int argc, char** argv) {
         a_ln_ffn = 0.0f;
         std::vector<float> s_ffn;
         const std::vector<float>* sp = nullptr;
-        if (mg_w8 && mu_w8) {
+        if (mg_w8 && mu_w8 && !w8_normopt) {
             quant_w8(nmg); quant_w8(nmu);
             lmg_last = 0.0; lmu_last = 0.0;
         } else {
@@ -1417,6 +1425,10 @@ int main(int argc, char** argv) {
                     sp = &s_ffn;
                 }
             }
+            if (mg_w8 && mu_w8) {
+                quant_w8(nmg, sp); quant_w8(nmu, sp);
+                lmg_last = 0.0; lmu_last = 0.0;
+            } else {
             auto wt = compute_sink_weights(x_q, M, MG_HIDDEN, seq_lens, 0.0f, nthreads);
             auto gm = compute_streaming_grams(x_bf_work, x_q, wt, M, MG_HIDDEN, nthreads);
             auto sv = prepare_solver(gm, MG_HIDDEN, 0.01, 0.03);
@@ -1431,6 +1443,7 @@ int main(int argc, char** argv) {
                 const auto& tmu = store.get(nmu);
                 auto Wmu = load_and_rotate_bf16((const uint16_t*)tmu.ptr, MG_INTERMEDIATE, MG_HIDDEN, sp, nullptr, nthreads);
                 lmu_last = quant_w4_solver(nmu, Wmu, MG_INTERMEDIATE, MG_HIDDEN, gm, sv, alpha_qep_attn);
+            }
             }
         }
         mg_out = make_slice(nmg);

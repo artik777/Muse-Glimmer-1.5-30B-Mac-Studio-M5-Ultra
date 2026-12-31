@@ -544,7 +544,7 @@ struct GlimmerEngine::Impl {
         } else if (pf_mode == 4 && M >= 128u && N >= 2048u) {
             pso = is_i8 ? pso_w8a8_h512_pf_128x64_sg4 : pso_w4a8_h512_pf_128x64_sg4;
             bm = 128u; bn = 64u; tpg = 128u;
-        } else if (M >= 256u && N >= 2048u && (is_i8 || K <= 8192u)) {
+        } else if (M >= 256u && N >= 2048u) {
             pso = is_i8 ? pso_w8a8_h512_pf_128x64_sg4 : pso_w4a8_h512_pf_128x64_sg4;
             bm = 128u; bn = 64u; tpg = 128u;
         } else {
