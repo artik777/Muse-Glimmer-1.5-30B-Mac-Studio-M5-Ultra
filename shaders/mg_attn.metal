@@ -361,7 +361,13 @@ void mg_attn_reduce_gated_i8_h512(
         l_tot += part_l[base_idx + sp] * w;
         device const float* po = part_o + (base_idx + sp) * MG_HEAD_DIM + d0;
         #pragma clang loop unroll(full)
-        for (uint j = 0u; j < 16u; ++j) v[j] += po[j] * w;
+        for (uint k = 0u; k < 4u; ++k) {
+            const float4 p4 = *reinterpret_cast<device const float4*>(po + (k << 2));
+            v[k*4u+0u] = fma(p4.x, w, v[k*4u+0u]);
+            v[k*4u+1u] = fma(p4.y, w, v[k*4u+1u]);
+            v[k*4u+2u] = fma(p4.z, w, v[k*4u+2u]);
+            v[k*4u+3u] = fma(p4.w, w, v[k*4u+3u]);
+        }
     }
 
     const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;

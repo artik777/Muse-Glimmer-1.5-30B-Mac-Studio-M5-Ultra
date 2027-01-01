@@ -92,12 +92,15 @@ struct GlimmerEngine::Impl {
     id<MTLComputePipelineState> pso_rms_norm_bf16_i8 = nil;
     id<MTLComputePipelineState> pso_rms_norm_bf16_i8_g256 = nil;
     id<MTLComputePipelineState> pso_rms_norm_bf16_i8_h512 = nil;
+    id<MTLComputePipelineState> pso_touch_slab = nil;
     id<MTLComputePipelineState> pso_post_add_pre = nil;
     id<MTLComputePipelineState> pso_post_add_pre_i8 = nil;
     id<MTLComputePipelineState> pso_post_add_pre_i8_g256 = nil;
     id<MTLComputePipelineState> pso_post_add_pre_i8_h512 = nil;
+    id<MTLComputePipelineState> pso_post_add_pre_i8_h512_tap = nil;
     id<MTLComputePipelineState> pso_sk_post_add_pre_i8_g256 = nil;
     id<MTLComputePipelineState> pso_sk_post_add_pre_i8_h512 = nil;
+    id<MTLComputePipelineState> pso_sk_post_add_pre_i8_h512_tap = nil;
     id<MTLComputePipelineState> pso_quant_i8_g256_row = nil;
     id<MTLComputePipelineState> pso_quant_i8_g128_row = nil;
     id<MTLComputePipelineState> pso_quant_i8_h512_row = nil;
@@ -110,6 +113,7 @@ struct GlimmerEngine::Impl {
     id<MTLComputePipelineState> pso_w8a8_h512_gemv_swiglu = nil;
     id<MTLComputePipelineState> pso_w8a8_h512_gemv = nil;
     id<MTLComputePipelineState> pso_w8a8_h512_lm_head = nil;
+    id<MTLComputePipelineState> pso_w8a8_h512_lm_head_argmax_p1 = nil;
     id<MTLComputePipelineState> pso_w4a8_g256_gemv = nil;
     id<MTLComputePipelineState> pso_w4a8_g256_gemv_swiglu = nil;
     id<MTLComputePipelineState> pso_w8a8_g256_gemv = nil;
@@ -249,6 +253,10 @@ struct GlimmerEngine::Impl {
     id<MTLComputePipelineState> pso_df_conv_finish = nil;
     id<MTLComputePipelineState> pso_sk_df_qk_rope_kv = nil;
     id<MTLComputePipelineState> pso_sk_df_conv_finish = nil;
+    id<MTLComputePipelineState> pso_sk_df_fc_norm_i8_h512 = nil;
+    id<MTLComputePipelineState> pso_sk_df_conv_prep_i8_h512 = nil;
+    id<MTLComputePipelineState> pso_sk_df_conv_finish_norm_i8_h512 = nil;
+    id<MTLComputePipelineState> pso_df_conv_finish_norm_i8_h512_batch = nil;
     id<MTLComputePipelineState> pso_df_attn = nil;
     id<MTLComputePipelineState> pso_df_attn_i8 = nil;
     id<MTLComputePipelineState> pso_df_attn_i8_g256 = nil;
@@ -374,8 +382,10 @@ struct GlimmerEngine::Impl {
 
     void encode_qk_rope_kv(id<MTLComputeCommandEncoder> enc,
                            NSUInteger q_off, NSUInteger k_off, NSUInteger v_off,
-                           const LayerKV& lk, const MgQkRopeArgs& qa)
+                           const LayerKV& lk, const MgQkRopeArgs& qa,
+                           id<MTLBuffer> tree_buf = nil)
     {
+        id<MTLBuffer> tb = tree_buf ? tree_buf : buf_ids;
         if (lk.is_i8) {
             [enc setComputePipelineState:pso_qk_rope_kv_i8];
             [enc setBuffer:buf_q offset:q_off atIndex:0];
@@ -386,6 +396,7 @@ struct GlimmerEngine::Impl {
             [enc setBuffer:lk.ks offset:0 atIndex:5];
             [enc setBuffer:lk.vs offset:0 atIndex:6];
             [enc setBytes:&qa length:sizeof(qa) atIndex:7];
+            [enc setBuffer:tb offset:0 atIndex:8];
         } else {
             [enc setComputePipelineState:pso_qk_rope_kv];
             [enc setBuffer:buf_q offset:q_off atIndex:0];
@@ -394,6 +405,7 @@ struct GlimmerEngine::Impl {
             [enc setBuffer:lk.k offset:0 atIndex:3];
             [enc setBuffer:lk.v offset:0 atIndex:4];
             [enc setBytes:&qa length:sizeof(qa) atIndex:5];
+            [enc setBuffer:tb offset:0 atIndex:6];
         }
         [enc dispatchThreadgroups:MTLSizeMake(MG_HEADS + MG_KV_HEADS, qa.rows, 1)
             threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
@@ -401,8 +413,10 @@ struct GlimmerEngine::Impl {
 
     void encode_attn_split(id<MTLComputeCommandEncoder> enc,
                            NSUInteger q_off, NSUInteger po_off, NSUInteger pm_off, NSUInteger pl_off,
-                           const LayerKV& lk, const MgAttnArgs& aa, bool use_nax)
+                           const LayerKV& lk, const MgAttnArgs& aa, bool use_nax,
+                           id<MTLBuffer> tree_buf = nil)
     {
+        id<MTLBuffer> tb = tree_buf ? tree_buf : (df_out_tree ? df_out_tree : buf_ids);
         if (lk.is_i8) {
             [enc setComputePipelineState:(use_nax ? pso_attn_nax_split_i8 : pso_attn_split_i8)];
             [enc setBuffer:buf_q offset:q_off atIndex:0];
@@ -414,7 +428,7 @@ struct GlimmerEngine::Impl {
             [enc setBuffer:buf_part_m offset:pm_off atIndex:6];
             [enc setBuffer:buf_part_l offset:pl_off atIndex:7];
             [enc setBytes:&aa length:sizeof(aa) atIndex:8];
-            [enc setBuffer:(df_out_tree ? df_out_tree : buf_ids) offset:0 atIndex:9];
+            [enc setBuffer:tb offset:0 atIndex:9];
         } else {
             [enc setComputePipelineState:(use_nax ? pso_attn_nax_split : pso_attn_split)];
             [enc setBuffer:buf_q offset:q_off atIndex:0];
@@ -424,7 +438,7 @@ struct GlimmerEngine::Impl {
             [enc setBuffer:buf_part_m offset:pm_off atIndex:4];
             [enc setBuffer:buf_part_l offset:pl_off atIndex:5];
             [enc setBytes:&aa length:sizeof(aa) atIndex:6];
-            [enc setBuffer:(df_out_tree ? df_out_tree : buf_ids) offset:0 atIndex:7];
+            [enc setBuffer:tb offset:0 atIndex:7];
         }
         [enc dispatchThreadgroups:MTLSizeMake(MG_KV_HEADS, use_nax ? ((aa.rows + 3u) >> 2) : aa.rows, aa.splits)
             threadsPerThreadgroup:MTLSizeMake(128u, 1, 1)];
@@ -544,6 +558,9 @@ struct GlimmerEngine::Impl {
         } else if (pf_mode == 4 && M >= 128u && N >= 2048u) {
             pso = is_i8 ? pso_w8a8_h512_pf_128x64_sg4 : pso_w4a8_h512_pf_128x64_sg4;
             bm = 128u; bn = 64u; tpg = 128u;
+        } else if (M >= 256u && N >= 2048u && K <= 8192u) {
+            pso = is_i8 ? pso_w8a8_h512_pf_128x64_sg4_r : pso_w4a8_h512_pf_128x64_sg4_r;
+            bm = 128u; bn = 64u; tpg = 128u;
         } else if (M >= 256u && N >= 2048u) {
             pso = is_i8 ? pso_w8a8_h512_pf_128x64_sg4 : pso_w4a8_h512_pf_128x64_sg4;
             bm = 128u; bn = 64u; tpg = 128u;
@@ -659,21 +676,25 @@ struct GlimmerEngine::Impl {
             if (tot <= 16u) {
                 encode_w4a8_sk_raw(enc, buf_mgate, 0, buf_act_sc, 0, df_fc, 0, 16u, MG_HIDDEN, 5u * MG_HIDDEN, 13u);
                 barrier();
-                encode_sk_reduce_bf16(enc, 0, df_ctx_raw, 0, MG_HIDDEN, 5u * MG_HIDDEN, 13u);
+                uint32_t fa[4] = {16u, 16u, 13u, MG_HIDDEN};
+                [enc setComputePipelineState:pso_sk_df_fc_norm_i8_h512];
+                [enc setBuffer:buf_sk_part offset:0 atIndex:0];
+                [enc setBuffer:df_hidden_norm.buf offset:df_hidden_norm.offset atIndex:1];
+                [enc setBuffer:df_ctx offset:0 atIndex:2];
+                [enc setBuffer:buf_act_sc offset:0 atIndex:3];
+                [enc setBytes:fa length:sizeof(fa) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(16u, 1, 1) threadsPerThreadgroup:MTLSizeMake(416, 1, 1)];
             } else {
                 encode_h512_pf(enc, buf_mgate, 0, buf_act_sc, 0, df_fc, df_ctx_raw, 0, tot, MG_HIDDEN, 5u * MG_HIDDEN, false);
-            }
-            barrier();
-            {
-                const uint32_t norm_rows = (tot <= 16u) ? 16u : tot;
-                MgNormArgs na{MG_HIDDEN, norm_rows, MG_RMS_EPS, MG_POST_NORM_EPS, 0u};
+                barrier();
+                MgNormArgs na{MG_HIDDEN, tot, MG_RMS_EPS, MG_POST_NORM_EPS, 0u};
                 [enc setComputePipelineState:pso_rms_norm_i8_h512];
                 [enc setBuffer:df_ctx_raw offset:0 atIndex:0];
                 [enc setBuffer:df_hidden_norm.buf offset:df_hidden_norm.offset atIndex:1];
                 [enc setBuffer:df_ctx offset:0 atIndex:2];
                 [enc setBuffer:buf_act_sc offset:0 atIndex:3];
                 [enc setBytes:&na length:sizeof(na) atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake(norm_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(tot, 1, 1) threadsPerThreadgroup:MTLSizeMake(416, 1, 1)];
             }
             barrier();
             const uint32_t stride_rows = (tot <= 16u) ? 16u : (((tot + 63u) / 64u) * 64u);
@@ -842,23 +863,29 @@ struct GlimmerEngine::Impl {
                 [enc setBuffer:df_ctx_raw offset:0 atIndex:4];
                 [enc setBytes:&ga length:sizeof(ga) atIndex:5];
                 [enc dispatchThreadgroups:MTLSizeMake((MG_HIDDEN + 15u) / 16u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                barrier();
+                MgNormArgs na{MG_HIDDEN, 1u, MG_RMS_EPS, MG_POST_NORM_EPS, 0u};
+                [enc setComputePipelineState:pso_rms_norm_i8_h512];
+                [enc setBuffer:df_ctx_raw offset:0 atIndex:0];
+                [enc setBuffer:df_hidden_norm.buf offset:df_hidden_norm.offset atIndex:1];
+                [enc setBuffer:df_ctx offset:0 atIndex:2];
+                [enc setBuffer:buf_act_sc offset:0 atIndex:3];
+                [enc setBytes:&na length:sizeof(na) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(1u, 1, 1) threadsPerThreadgroup:MTLSizeMake(416, 1, 1)];
             } else if (rows <= 16u) {
                 encode_w4a8_sk_raw(enc, buf_mgate, 0, buf_act_sc, 0, df_fc, 0, 16u, MG_HIDDEN, 5u * MG_HIDDEN, 13u);
                 barrier();
-                encode_sk_reduce_bf16(enc, 0, df_ctx_raw, 0, MG_HIDDEN, 5u * MG_HIDDEN, 13u);
+                uint32_t fa[4] = {16u, 16u, 13u, MG_HIDDEN};
+                [enc setComputePipelineState:pso_sk_df_fc_norm_i8_h512];
+                [enc setBuffer:buf_sk_part offset:0 atIndex:0];
+                [enc setBuffer:df_hidden_norm.buf offset:df_hidden_norm.offset atIndex:1];
+                [enc setBuffer:df_ctx offset:0 atIndex:2];
+                [enc setBuffer:buf_act_sc offset:0 atIndex:3];
+                [enc setBytes:fa length:sizeof(fa) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(16u, 1, 1) threadsPerThreadgroup:MTLSizeMake(416, 1, 1)];
             } else {
-                MgGemmArgs ga{rows, MG_HIDDEN, 5u * MG_HIDDEN, 1u};
-                [enc setComputePipelineState:(fc_i8 ? pso_w8a8_h512_pf_64x64_sg2 : pso_w4a8_h512_pf_64x64_sg2)];
-                [enc setBuffer:buf_mgate offset:0 atIndex:0];
-                [enc setBuffer:buf_act_sc offset:0 atIndex:1];
-                [enc setBuffer:df_fc.buf offset:df_fc.offset atIndex:2];
-                [enc setBuffer:df_fc.buf offset:df_fc.sb_offset atIndex:3];
-                [enc setBuffer:df_ctx_raw offset:0 atIndex:4];
-                [enc setBytes:&ga length:sizeof(ga) atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake((MG_HIDDEN + 63u) / 64u, (rows + 63u) / 64u, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-            }
-            barrier();
-            {
+                encode_h512_pf(enc, buf_mgate, 0, buf_act_sc, 0, df_fc, df_ctx_raw, 0, rows, MG_HIDDEN, 5u * MG_HIDDEN, false);
+                barrier();
                 MgNormArgs na{MG_HIDDEN, q_rows, MG_RMS_EPS, MG_POST_NORM_EPS, 0u};
                 [enc setComputePipelineState:pso_rms_norm_i8_h512];
                 [enc setBuffer:df_ctx_raw offset:0 atIndex:0];
@@ -866,7 +893,7 @@ struct GlimmerEngine::Impl {
                 [enc setBuffer:df_ctx offset:0 atIndex:2];
                 [enc setBuffer:buf_act_sc offset:0 atIndex:3];
                 [enc setBytes:&na length:sizeof(na) atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake(q_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(q_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(416, 1, 1)];
             }
             barrier();
             const uint32_t kv_stride_rows = (rows == 1u) ? 1u : ((rows <= 16u) ? 16u : (((rows + 63u) / 64u) * 64u));
@@ -888,19 +915,44 @@ struct GlimmerEngine::Impl {
                     [enc setBuffer:df_v_tmp offset:(NSUInteger)li * l_kv_bytes atIndex:4];
                     [enc dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 }
+                barrier();
+                DfQkRopeArgsHost qa{rows, pos0, 0u};
+                for (int li = 0; li < 5; ++li) {
+                    [enc setComputePipelineState:pso_df_qk_rope_kv];
+                    [enc setBuffer:df_q offset:0 atIndex:0];
+                    [enc setBuffer:df_k_tmp offset:(NSUInteger)li * l_kv_bytes atIndex:1];
+                    [enc setBuffer:df_v_tmp offset:(NSUInteger)li * l_kv_bytes atIndex:2];
+                    [enc setBuffer:df_layers[li].q_norm.buf offset:df_layers[li].q_norm.offset atIndex:3];
+                    [enc setBuffer:df_layers[li].k_norm.buf offset:df_layers[li].k_norm.offset atIndex:4];
+                    [enc setBuffer:kc[li] offset:0 atIndex:5];
+                    [enc setBuffer:vc[li] offset:0 atIndex:6];
+                    [enc setBytes:&qa length:sizeof(qa) atIndex:7];
+                    [enc dispatchThreadgroups:MTLSizeMake(8u, rows, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                }
             } else if (rows <= 16u) {
+                // Wave 23B: Fused Split-K Reduce(K/V) + K-Norm + RoPE + Ring KV write (eliminates 10 sk_reduce + 1 barrier + df_k/v_tmp!)
                 constexpr NSUInteger kSlot = 4ULL * 16ULL * 1024ULL * sizeof(float);
                 for (int li = 0; li < 5; ++li) {
                     encode_w4a8_sk_raw(enc, df_ctx, 0, buf_act_sc, 0, df_layers[li].k_proj, (NSUInteger)(2 * li)     * kSlot, 16u, 1024u, MG_HIDDEN, 4u);
                     encode_w4a8_sk_raw(enc, df_ctx, 0, buf_act_sc, 0, df_layers[li].v_proj, (NSUInteger)(2 * li + 1) * kSlot, 16u, 1024u, MG_HIDDEN, 4u);
                 }
                 barrier();
+                DfQkRopeArgsHost qa{rows, pos0, 0u | (4u << 8) | (16u << 16)};
                 for (int li = 0; li < 5; ++li) {
-                    encode_sk_reduce_bf16(enc, (NSUInteger)(2 * li)     * kSlot, df_k_tmp, (NSUInteger)li * l_kv_bytes, 1024u, MG_HIDDEN, 4u);
-                    encode_sk_reduce_bf16(enc, (NSUInteger)(2 * li + 1) * kSlot, df_v_tmp, (NSUInteger)li * l_kv_bytes, 1024u, MG_HIDDEN, 4u);
+                    [enc setComputePipelineState:pso_sk_df_qk_rope_kv];
+                    [enc setBuffer:buf_sk_part offset:0 atIndex:0];
+                    [enc setBuffer:buf_sk_part offset:(NSUInteger)(2 * li) * kSlot atIndex:1];
+                    [enc setBuffer:buf_sk_part offset:(NSUInteger)(2 * li + 1) * kSlot atIndex:2];
+                    [enc setBuffer:df_q offset:0 atIndex:3];
+                    [enc setBuffer:df_layers[li].q_norm.buf offset:df_layers[li].q_norm.offset atIndex:4];
+                    [enc setBuffer:df_layers[li].k_norm.buf offset:df_layers[li].k_norm.offset atIndex:5];
+                    [enc setBuffer:kc[li] offset:0 atIndex:6];
+                    [enc setBuffer:vc[li] offset:0 atIndex:7];
+                    [enc setBytes:&qa length:sizeof(qa) atIndex:8];
+                    [enc dispatchThreadgroups:MTLSizeMake(8u, rows, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                 }
             } else {
-                MgGemmArgs ga{rows, 1024u, MG_HIDDEN, 1u};
+                MgGemmArgs ga{rows, 1024u, MG_HIDDEN, 4u};
                 [enc setComputePipelineState:(kv_i8 ? pso_w8a8_h512_pf_64x64_sg2 : pso_w4a8_h512_pf_64x64_sg2)];
                 [enc setBuffer:df_ctx offset:0 atIndex:0];
                 [enc setBuffer:buf_act_sc offset:0 atIndex:1];
@@ -916,20 +968,20 @@ struct GlimmerEngine::Impl {
                     [enc setBuffer:df_v_tmp offset:(NSUInteger)li * l_kv_bytes atIndex:4];
                     [enc dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                 }
-            }
-            barrier();
-            DfQkRopeArgsHost qa{rows, pos0, 0u};
-            for (int li = 0; li < 5; ++li) {
-                [enc setComputePipelineState:pso_df_qk_rope_kv];
-                [enc setBuffer:df_q offset:0 atIndex:0];
-                [enc setBuffer:df_k_tmp offset:(NSUInteger)li * l_kv_bytes atIndex:1];
-                [enc setBuffer:df_v_tmp offset:(NSUInteger)li * l_kv_bytes atIndex:2];
-                [enc setBuffer:df_layers[li].q_norm.buf offset:df_layers[li].q_norm.offset atIndex:3];
-                [enc setBuffer:df_layers[li].k_norm.buf offset:df_layers[li].k_norm.offset atIndex:4];
-                [enc setBuffer:kc[li] offset:0 atIndex:5];
-                [enc setBuffer:vc[li] offset:0 atIndex:6];
-                [enc setBytes:&qa length:sizeof(qa) atIndex:7];
-                [enc dispatchThreadgroups:MTLSizeMake(8u, rows, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                barrier();
+                DfQkRopeArgsHost qa{rows, pos0, 0u};
+                for (int li = 0; li < 5; ++li) {
+                    [enc setComputePipelineState:pso_df_qk_rope_kv];
+                    [enc setBuffer:df_q offset:0 atIndex:0];
+                    [enc setBuffer:df_k_tmp offset:(NSUInteger)li * l_kv_bytes atIndex:1];
+                    [enc setBuffer:df_v_tmp offset:(NSUInteger)li * l_kv_bytes atIndex:2];
+                    [enc setBuffer:df_layers[li].q_norm.buf offset:df_layers[li].q_norm.offset atIndex:3];
+                    [enc setBuffer:df_layers[li].k_norm.buf offset:df_layers[li].k_norm.offset atIndex:4];
+                    [enc setBuffer:kc[li] offset:0 atIndex:5];
+                    [enc setBuffer:vc[li] offset:0 atIndex:6];
+                    [enc setBytes:&qa length:sizeof(qa) atIndex:7];
+                    [enc dispatchThreadgroups:MTLSizeMake(8u, rows, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                }
             }
             barrier();
             return;
@@ -1092,15 +1144,26 @@ struct GlimmerEngine::Impl {
         }
         barrier();
 
-        // 2. 5 Assistant layers (Wave 11: Full W4A8_G128 + Metal 4 NAX 32x32 df_attn!)
+        // 2. 5 Assistant layers (Wave 23B: Full Fusion -31 barriers + 0B-SRAM NAX df_attn!)
+        const bool lm_is_h512 = (lm_use.dtype == MGQ_I4_H512 || lm_use.dtype == MGQ_I8_H512);
+        const bool sel_is_h512 = (df_sel_proj.dtype == MGQ_I8_H512);
+        const bool lm_is_g256 = (lm_use.dtype == MGQ_I4_G256 || lm_use.dtype == MGQ_I8_G256);
+        const bool sel_is_g256 = (df_sel_proj.dtype == MGQ_I8_G256);
+        const bool use_lm_w4a8 = (use_df_w4a8 && (lm_is_h512 == sel_is_h512) && (lm_is_g256 == sel_is_g256) &&
+                                  (df_sel_proj.dtype == MGQ_I8_G128 || df_sel_proj.dtype == MGQ_I8_G256 || df_sel_proj.dtype == MGQ_I8_H512));
+        static const bool env_df_fuse = !getenv("MG_DF_FUSE") || atoi(getenv("MG_DF_FUSE")) != 0;
+        const bool df_fuse_h512 = (env_df_fuse && use_df_w4a8 && df_h512 &&
+                                   (df_layers[0].aconv_proj.dtype == MGQ_I4_H512 || df_layers[0].aconv_proj.dtype == MGQ_I8_H512) &&
+                                   (df_layers[0].mconv_proj.dtype == MGQ_I4_H512 || df_layers[0].mconv_proj.dtype == MGQ_I8_H512));
+        const bool df_fused_final_norm = (df_fuse_h512 && use_lm_w4a8 && lm_is_h512);
         const uint32_t df_eff_len = std::min(pos0 + B, MG_SLIDING_WINDOW);
         const bool use_df_nax_attn = df_h512 || (df_eff_len >= 512u);
-        const uint32_t df_attn_splits = (df_eff_len >= 1024u) ? 8u : ((df_eff_len >= 256u) ? 4u : 1u);
+        const uint32_t df_attn_splits = (df_eff_len >= 512u) ? 8u : ((df_eff_len >= 128u) ? 4u : 2u);
         for (int li = 0; li < 5; ++li) {
             const auto& dl = df_layers[li];
-            // input_layernorm (plain) -> df_h (+ dual I8 output into df_c16 when W4A8 active so aconv_proj uses W4A8!)
+            // input_layernorm (plain) -> df_h (+ dual I8 output into df_c16 when W4A8 active; skipped for li>0 when fused into prev mlp_down!)
             const bool aconv_w4a8 = use_df_w4a8 && (dl.aconv_proj.dtype == MGQ_I4_G128 || dl.aconv_proj.dtype == MGQ_I4_G256 || dl.aconv_proj.dtype == MGQ_I4_H512 || dl.aconv_proj.dtype == MGQ_I8_H512);
-            {
+            if (!(df_fuse_h512 && li > 0)) {
                 MgNormArgs na{MG_HIDDEN, B, MG_RMS_EPS, MG_POST_NORM_EPS, 0u};
                 if (aconv_w4a8) {
                     [enc setComputePipelineState:(df_h512 ? pso_rms_norm_bf16_i8_h512 : (df_g256 ? pso_rms_norm_bf16_i8_g256 : pso_rms_norm_bf16_i8))];
@@ -1117,47 +1180,62 @@ struct GlimmerEngine::Impl {
                     [enc setBuffer:df_h offset:0 atIndex:2];
                     [enc setBytes:&na length:sizeof(na) atIndex:3];
                 }
-                [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(df_h512 ? 512 : 256, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(df_h512 ? 416 : 256, 1, 1)];
+                barrier();
             }
-            barrier();
 
-            // attention_conv prep (Native W4A8 for aconv_proj + zero-barrier I8 quant!)
-            if (aconv_w4a8) {
+            // attention_conv prep (Wave 23B: Fused SK-reduce + df_dyn write + conv_prep + RHT-512 I8 in 1 kernel!)
+            if (df_fuse_h512) {
                 encode_w4a8_sk_raw(enc, df_c16, 0, buf_act_sc, 0, dl.aconv_proj, 0, B, 1664u, MG_HIDDEN, 4u);
                 barrier();
-                encode_sk_reduce_bf16(enc, 0, df_dyn, 0, 1664u, MG_HIDDEN, 4u);
+                uint32_t ca[2] = {B, 4u};
+                [enc setComputePipelineState:pso_sk_df_conv_prep_i8_h512];
+                [enc setBuffer:df_h offset:0 atIndex:0];
+                [enc setBuffer:buf_sk_part offset:0 atIndex:1];
+                [enc setBuffer:dl.aconv_base.buf offset:dl.aconv_base.offset atIndex:2];
+                [enc setBuffer:df_dyn offset:0 atIndex:3];
+                [enc setBuffer:df_c16 offset:0 atIndex:4];
+                [enc setBuffer:buf_act_sc offset:0 atIndex:5];
+                [enc setBytes:ca length:sizeof(ca) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(416, 1, 1)];
             } else {
-                encode_linear(enc, df_h, 0, dl.aconv_proj, df_dyn, 0, B, 1664u, MG_HIDDEN);
-            }
-            barrier();
-            if (use_df_w4a8 && df_h512) {
-                uint32_t mt = B;
-                [enc setComputePipelineState:pso_df_conv_prep_i8_h512_batch];
-                [enc setBuffer:df_h offset:0 atIndex:0];
-                [enc setBuffer:df_dyn offset:0 atIndex:1];
-                [enc setBuffer:dl.aconv_base.buf offset:dl.aconv_base.offset atIndex:2];
-                [enc setBuffer:df_c16 offset:0 atIndex:3];
-                [enc setBuffer:buf_act_sc offset:0 atIndex:4];
-                [enc setBytes:&mt length:sizeof(mt) atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
-            } else if (use_df_w4a8) {
-                [enc setComputePipelineState:(df_g256 ? pso_df_conv_prep_i8_g256 : pso_df_conv_prep_i8)];
-                [enc setBuffer:df_h offset:0 atIndex:0];
-                [enc setBuffer:df_dyn offset:0 atIndex:1];
-                [enc setBuffer:dl.aconv_base.buf offset:dl.aconv_base.offset atIndex:2];
-                [enc setBuffer:df_c16 offset:0 atIndex:3];
-                [enc setBuffer:buf_act_sc offset:0 atIndex:4];
-                uint32_t ng = df_g256 ? (MG_HIDDEN >> 8) : (MG_HIDDEN >> 7);
-                [enc dispatchThreadgroups:MTLSizeMake((ng + 7) / 8, B, 1)
-                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            } else {
-                [enc setComputePipelineState:pso_df_conv_prep];
-                [enc setBuffer:df_h offset:0 atIndex:0];
-                [enc setBuffer:df_dyn offset:0 atIndex:1];
-                [enc setBuffer:dl.aconv_base.buf offset:dl.aconv_base.offset atIndex:2];
-                [enc setBuffer:df_c16 offset:0 atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake((MG_HIDDEN + 63) / 64, (B + 3) / 4, 1)
-                    threadsPerThreadgroup:MTLSizeMake(64, 4, 1)];
+                if (aconv_w4a8) {
+                    encode_w4a8_sk_raw(enc, df_c16, 0, buf_act_sc, 0, dl.aconv_proj, 0, B, 1664u, MG_HIDDEN, 4u);
+                    barrier();
+                    encode_sk_reduce_bf16(enc, 0, df_dyn, 0, 1664u, MG_HIDDEN, 4u);
+                } else {
+                    encode_linear(enc, df_h, 0, dl.aconv_proj, df_dyn, 0, B, 1664u, MG_HIDDEN);
+                }
+                barrier();
+                if (use_df_w4a8 && df_h512) {
+                    uint32_t mt = B;
+                    [enc setComputePipelineState:pso_df_conv_prep_i8_h512_batch];
+                    [enc setBuffer:df_h offset:0 atIndex:0];
+                    [enc setBuffer:df_dyn offset:0 atIndex:1];
+                    [enc setBuffer:dl.aconv_base.buf offset:dl.aconv_base.offset atIndex:2];
+                    [enc setBuffer:df_c16 offset:0 atIndex:3];
+                    [enc setBuffer:buf_act_sc offset:0 atIndex:4];
+                    [enc setBytes:&mt length:sizeof(mt) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(416, 1, 1)];
+                } else if (use_df_w4a8) {
+                    [enc setComputePipelineState:(df_g256 ? pso_df_conv_prep_i8_g256 : pso_df_conv_prep_i8)];
+                    [enc setBuffer:df_h offset:0 atIndex:0];
+                    [enc setBuffer:df_dyn offset:0 atIndex:1];
+                    [enc setBuffer:dl.aconv_base.buf offset:dl.aconv_base.offset atIndex:2];
+                    [enc setBuffer:df_c16 offset:0 atIndex:3];
+                    [enc setBuffer:buf_act_sc offset:0 atIndex:4];
+                    uint32_t ng = df_g256 ? (MG_HIDDEN >> 8) : (MG_HIDDEN >> 7);
+                    [enc dispatchThreadgroups:MTLSizeMake((ng + 7) / 8, B, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                } else {
+                    [enc setComputePipelineState:pso_df_conv_prep];
+                    [enc setBuffer:df_h offset:0 atIndex:0];
+                    [enc setBuffer:df_dyn offset:0 atIndex:1];
+                    [enc setBuffer:dl.aconv_base.buf offset:dl.aconv_base.offset atIndex:2];
+                    [enc setBuffer:df_c16 offset:0 atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake((MG_HIDDEN + 63) / 64, (B + 3) / 4, 1)
+                        threadsPerThreadgroup:MTLSizeMake(64, 4, 1)];
+                }
             }
             barrier();
 
@@ -1191,7 +1269,7 @@ struct GlimmerEngine::Impl {
             }
             barrier();
 
-            // Non-causal block attention -> df_attn_out (NAX 32x32 FlashAttention for eff_len >= 512!)
+            // Non-causal block attention -> df_attn_out (Wave 23B: 0B-SRAM execution_simdgroup NAX FlashAttention!)
             if (use_df_w4a8 && use_df_nax_attn) {
                 DfAttnNaxArgsHost na{pos0, df_attn_splits, sm_scale};
                 [enc setComputePipelineState:pso_df_attn_nax_split];
@@ -1202,7 +1280,7 @@ struct GlimmerEngine::Impl {
                 [enc setBuffer:buf_part_m offset:0 atIndex:4];
                 [enc setBuffer:buf_part_l offset:0 atIndex:5];
                 [enc setBytes:&na length:sizeof(na) atIndex:6];
-                [enc dispatchThreadgroups:MTLSizeMake(8u, 2u, df_attn_splits) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(8u, 1u, df_attn_splits) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 barrier();
 
                 [enc setComputePipelineState:(df_h512 ? pso_df_attn_reduce_i8_h512 : (df_g256 ? pso_df_attn_reduce_i8_g256 : pso_df_attn_reduce_i8))];
@@ -1239,92 +1317,124 @@ struct GlimmerEngine::Impl {
             }
             barrier();
 
-            // O_proj + FUSED Split-K Reduce + conv_finish_add into df_x (eliminates sk_reduce + barrier + df_o!)
-            if (use_df_w4a8) {
+            // O_proj + FUSED Split-K Reduce + conv_finish_add (+ post_attn_ln + RHT-512 I8 in Wave 23B!)
+            if (df_fuse_h512) {
                 encode_w4a8_sk_raw(enc, df_attn_out, 0, buf_act_sc, 0, dl.o_proj, 0, B, MG_HIDDEN, 4096u, 4u);
                 barrier();
-                uint32_t osk = 4u;
-                [enc setComputePipelineState:pso_sk_df_conv_finish];
+                uint32_t fa[2] = {4u, 1u}; // sk=4, write_bf16=1
+                [enc setComputePipelineState:pso_sk_df_conv_finish_norm_i8_h512];
                 [enc setBuffer:df_x offset:0 atIndex:0];
                 [enc setBuffer:buf_sk_part offset:0 atIndex:1];
                 [enc setBuffer:df_dyn offset:0 atIndex:2];
                 [enc setBuffer:dl.aconv_base.buf offset:dl.aconv_base.offset atIndex:3];
-                [enc setBytes:&osk length:sizeof(osk) atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake((MG_HIDDEN + 63) / 64, (B + 3) / 4, 1)
-                    threadsPerThreadgroup:MTLSizeMake(64, 4, 1)];
-            } else {
-                encode_linear(enc, df_attn_out, 0, dl.o_proj, df_o, 0, B, MG_HIDDEN, 4096u);
+                [enc setBuffer:dl.post_attn_ln.buf offset:dl.post_attn_ln.offset atIndex:4];
+                [enc setBuffer:df_h offset:0 atIndex:5];
+                [enc setBuffer:df_c16 offset:0 atIndex:6];
+                [enc setBuffer:buf_act_sc offset:0 atIndex:7];
+                [enc setBytes:fa length:sizeof(fa) atIndex:8];
+                [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(416, 1, 1)];
                 barrier();
-                [enc setComputePipelineState:pso_df_conv_finish];
-                [enc setBuffer:df_x offset:0 atIndex:0];
-                [enc setBuffer:df_o offset:0 atIndex:1];
-                [enc setBuffer:df_dyn offset:0 atIndex:2];
-                [enc setBuffer:dl.aconv_base.buf offset:dl.aconv_base.offset atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake((MG_HIDDEN + 63) / 64, (B + 3) / 4, 1)
-                    threadsPerThreadgroup:MTLSizeMake(64, 4, 1)];
-            }
-            barrier();
 
-            // post_attention_layernorm (plain) -> df_h (+ dual I8 output into df_c16 when W4A8 active!)
-            const bool mconv_w4a8 = use_df_w4a8 && (dl.mconv_proj.dtype == MGQ_I4_G128 || dl.mconv_proj.dtype == MGQ_I4_G256 || dl.mconv_proj.dtype == MGQ_I4_H512 || dl.mconv_proj.dtype == MGQ_I8_H512);
-            {
-                MgNormArgs na{MG_HIDDEN, B, MG_RMS_EPS, MG_POST_NORM_EPS, 0u};
-                if (mconv_w4a8) {
-                    [enc setComputePipelineState:(df_h512 ? pso_rms_norm_bf16_i8_h512 : (df_g256 ? pso_rms_norm_bf16_i8_g256 : pso_rms_norm_bf16_i8))];
-                    [enc setBuffer:df_x offset:0 atIndex:0];
-                    [enc setBuffer:dl.post_attn_ln.buf offset:dl.post_attn_ln.offset atIndex:1];
-                    [enc setBuffer:df_h offset:0 atIndex:2];
-                    [enc setBuffer:df_c16 offset:0 atIndex:3];
-                    [enc setBuffer:buf_act_sc offset:0 atIndex:4];
-                    [enc setBytes:&na length:sizeof(na) atIndex:5];
-                } else {
-                    [enc setComputePipelineState:pso_rms_norm];
-                    [enc setBuffer:df_x offset:0 atIndex:0];
-                    [enc setBuffer:dl.post_attn_ln.buf offset:dl.post_attn_ln.offset atIndex:1];
-                    [enc setBuffer:df_h offset:0 atIndex:2];
-                    [enc setBytes:&na length:sizeof(na) atIndex:3];
-                }
-                [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(df_h512 ? 512 : 256, 1, 1)];
-            }
-            barrier();
-
-            // mlp_conv prep (Native W4A8 for mconv_proj + zero-barrier I8 quant!)
-            if (mconv_w4a8) {
+                // mlp_conv prep (Wave 23B: Fused SK-reduce + df_dyn write + conv_prep + RHT-512 I8!)
                 encode_w4a8_sk_raw(enc, df_c16, 0, buf_act_sc, 0, dl.mconv_proj, 0, B, 1664u, MG_HIDDEN, 4u);
                 barrier();
-                encode_sk_reduce_bf16(enc, 0, df_dyn, 0, 1664u, MG_HIDDEN, 4u);
+                uint32_t ca[2] = {B, 4u};
+                [enc setComputePipelineState:pso_sk_df_conv_prep_i8_h512];
+                [enc setBuffer:df_h offset:0 atIndex:0];
+                [enc setBuffer:buf_sk_part offset:0 atIndex:1];
+                [enc setBuffer:dl.mconv_base.buf offset:dl.mconv_base.offset atIndex:2];
+                [enc setBuffer:df_dyn offset:0 atIndex:3];
+                [enc setBuffer:df_c16 offset:0 atIndex:4];
+                [enc setBuffer:buf_act_sc offset:0 atIndex:5];
+                [enc setBytes:ca length:sizeof(ca) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(416, 1, 1)];
             } else {
-                encode_linear(enc, df_h, 0, dl.mconv_proj, df_dyn, 0, B, 1664u, MG_HIDDEN);
-            }
-            barrier();
-            if (use_df_w4a8 && df_h512) {
-                uint32_t mt = B;
-                [enc setComputePipelineState:pso_df_conv_prep_i8_h512_batch];
-                [enc setBuffer:df_h offset:0 atIndex:0];
-                [enc setBuffer:df_dyn offset:0 atIndex:1];
-                [enc setBuffer:dl.mconv_base.buf offset:dl.mconv_base.offset atIndex:2];
-                [enc setBuffer:df_c16 offset:0 atIndex:3];
-                [enc setBuffer:buf_act_sc offset:0 atIndex:4];
-                [enc setBytes:&mt length:sizeof(mt) atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
-            } else if (use_df_w4a8) {
-                [enc setComputePipelineState:(df_g256 ? pso_df_conv_prep_i8_g256 : pso_df_conv_prep_i8)];
-                [enc setBuffer:df_h offset:0 atIndex:0];
-                [enc setBuffer:df_dyn offset:0 atIndex:1];
-                [enc setBuffer:dl.mconv_base.buf offset:dl.mconv_base.offset atIndex:2];
-                [enc setBuffer:df_c16 offset:0 atIndex:3];
-                [enc setBuffer:buf_act_sc offset:0 atIndex:4];
-                uint32_t ng = df_g256 ? (MG_HIDDEN >> 8) : (MG_HIDDEN >> 7);
-                [enc dispatchThreadgroups:MTLSizeMake((ng + 7) / 8, B, 1)
-                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            } else {
-                [enc setComputePipelineState:pso_df_conv_prep];
-                [enc setBuffer:df_h offset:0 atIndex:0];
-                [enc setBuffer:df_dyn offset:0 atIndex:1];
-                [enc setBuffer:dl.mconv_base.buf offset:dl.mconv_base.offset atIndex:2];
-                [enc setBuffer:df_c16 offset:0 atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake((MG_HIDDEN + 63) / 64, (B + 3) / 4, 1)
-                    threadsPerThreadgroup:MTLSizeMake(64, 4, 1)];
+                if (use_df_w4a8) {
+                    encode_w4a8_sk_raw(enc, df_attn_out, 0, buf_act_sc, 0, dl.o_proj, 0, B, MG_HIDDEN, 4096u, 4u);
+                    barrier();
+                    uint32_t osk = 4u;
+                    [enc setComputePipelineState:pso_sk_df_conv_finish];
+                    [enc setBuffer:df_x offset:0 atIndex:0];
+                    [enc setBuffer:buf_sk_part offset:0 atIndex:1];
+                    [enc setBuffer:df_dyn offset:0 atIndex:2];
+                    [enc setBuffer:dl.aconv_base.buf offset:dl.aconv_base.offset atIndex:3];
+                    [enc setBytes:&osk length:sizeof(osk) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake((MG_HIDDEN + 63) / 64, (B + 3) / 4, 1)
+                        threadsPerThreadgroup:MTLSizeMake(64, 4, 1)];
+                } else {
+                    encode_linear(enc, df_attn_out, 0, dl.o_proj, df_o, 0, B, MG_HIDDEN, 4096u);
+                    barrier();
+                    [enc setComputePipelineState:pso_df_conv_finish];
+                    [enc setBuffer:df_x offset:0 atIndex:0];
+                    [enc setBuffer:df_o offset:0 atIndex:1];
+                    [enc setBuffer:df_dyn offset:0 atIndex:2];
+                    [enc setBuffer:dl.aconv_base.buf offset:dl.aconv_base.offset atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake((MG_HIDDEN + 63) / 64, (B + 3) / 4, 1)
+                        threadsPerThreadgroup:MTLSizeMake(64, 4, 1)];
+                }
+                barrier();
+
+                // post_attention_layernorm (plain) -> df_h (+ dual I8 output into df_c16 when W4A8 active!)
+                const bool mconv_w4a8 = use_df_w4a8 && (dl.mconv_proj.dtype == MGQ_I4_G128 || dl.mconv_proj.dtype == MGQ_I4_G256 || dl.mconv_proj.dtype == MGQ_I4_H512 || dl.mconv_proj.dtype == MGQ_I8_H512);
+                {
+                    MgNormArgs na{MG_HIDDEN, B, MG_RMS_EPS, MG_POST_NORM_EPS, 0u};
+                    if (mconv_w4a8) {
+                        [enc setComputePipelineState:(df_h512 ? pso_rms_norm_bf16_i8_h512 : (df_g256 ? pso_rms_norm_bf16_i8_g256 : pso_rms_norm_bf16_i8))];
+                        [enc setBuffer:df_x offset:0 atIndex:0];
+                        [enc setBuffer:dl.post_attn_ln.buf offset:dl.post_attn_ln.offset atIndex:1];
+                        [enc setBuffer:df_h offset:0 atIndex:2];
+                        [enc setBuffer:df_c16 offset:0 atIndex:3];
+                        [enc setBuffer:buf_act_sc offset:0 atIndex:4];
+                        [enc setBytes:&na length:sizeof(na) atIndex:5];
+                    } else {
+                        [enc setComputePipelineState:pso_rms_norm];
+                        [enc setBuffer:df_x offset:0 atIndex:0];
+                        [enc setBuffer:dl.post_attn_ln.buf offset:dl.post_attn_ln.offset atIndex:1];
+                        [enc setBuffer:df_h offset:0 atIndex:2];
+                        [enc setBytes:&na length:sizeof(na) atIndex:3];
+                    }
+                    [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(df_h512 ? 416 : 256, 1, 1)];
+                }
+                barrier();
+
+                // mlp_conv prep (Native W4A8 for mconv_proj + zero-barrier I8 quant!)
+                if (mconv_w4a8) {
+                    encode_w4a8_sk_raw(enc, df_c16, 0, buf_act_sc, 0, dl.mconv_proj, 0, B, 1664u, MG_HIDDEN, 4u);
+                    barrier();
+                    encode_sk_reduce_bf16(enc, 0, df_dyn, 0, 1664u, MG_HIDDEN, 4u);
+                } else {
+                    encode_linear(enc, df_h, 0, dl.mconv_proj, df_dyn, 0, B, 1664u, MG_HIDDEN);
+                }
+                barrier();
+                if (use_df_w4a8 && df_h512) {
+                    uint32_t mt = B;
+                    [enc setComputePipelineState:pso_df_conv_prep_i8_h512_batch];
+                    [enc setBuffer:df_h offset:0 atIndex:0];
+                    [enc setBuffer:df_dyn offset:0 atIndex:1];
+                    [enc setBuffer:dl.mconv_base.buf offset:dl.mconv_base.offset atIndex:2];
+                    [enc setBuffer:df_c16 offset:0 atIndex:3];
+                    [enc setBuffer:buf_act_sc offset:0 atIndex:4];
+                    [enc setBytes:&mt length:sizeof(mt) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(416, 1, 1)];
+                } else if (use_df_w4a8) {
+                    [enc setComputePipelineState:(df_g256 ? pso_df_conv_prep_i8_g256 : pso_df_conv_prep_i8)];
+                    [enc setBuffer:df_h offset:0 atIndex:0];
+                    [enc setBuffer:df_dyn offset:0 atIndex:1];
+                    [enc setBuffer:dl.mconv_base.buf offset:dl.mconv_base.offset atIndex:2];
+                    [enc setBuffer:df_c16 offset:0 atIndex:3];
+                    [enc setBuffer:buf_act_sc offset:0 atIndex:4];
+                    uint32_t ng = df_g256 ? (MG_HIDDEN >> 8) : (MG_HIDDEN >> 7);
+                    [enc dispatchThreadgroups:MTLSizeMake((ng + 7) / 8, B, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                } else {
+                    [enc setComputePipelineState:pso_df_conv_prep];
+                    [enc setBuffer:df_h offset:0 atIndex:0];
+                    [enc setBuffer:df_dyn offset:0 atIndex:1];
+                    [enc setBuffer:dl.mconv_base.buf offset:dl.mconv_base.offset atIndex:2];
+                    [enc setBuffer:df_c16 offset:0 atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake((MG_HIDDEN + 63) / 64, (B + 3) / 4, 1)
+                        threadsPerThreadgroup:MTLSizeMake(64, 4, 1)];
+                }
             }
             barrier();
 
@@ -1398,8 +1508,26 @@ struct GlimmerEngine::Impl {
             }
             barrier();
 
-            // MLP down + FUSED Split-K Reduce + conv_finish_add into df_x!
-            if (use_df_w4a8) {
+            // MLP down + FUSED Split-K Reduce + conv_finish_add (+ next input_ln or final df_norm in Wave 23B!)
+            if (df_fuse_h512 && (li < 4 || df_fused_final_norm)) {
+                uint32_t df_dsk = 4u;
+                encode_w4a8_sk_raw(enc, df_mact, 0, buf_act_sc, 0, dl.mlp_down, 0, B, MG_HIDDEN, MG_INTERMEDIATE, df_dsk);
+                barrier();
+                const bool is_final = (li == 4);
+                const WeightView& next_ln = is_final ? df_norm : df_layers[li + 1].input_ln;
+                uint32_t fa[2] = {df_dsk, is_final ? 2u : 1u}; // is_final -> shift_row1_for_lm=1, write_bf16=0
+                [enc setComputePipelineState:pso_sk_df_conv_finish_norm_i8_h512];
+                [enc setBuffer:df_x offset:0 atIndex:0];
+                [enc setBuffer:buf_sk_part offset:0 atIndex:1];
+                [enc setBuffer:df_dyn offset:0 atIndex:2];
+                [enc setBuffer:dl.mconv_base.buf offset:dl.mconv_base.offset atIndex:3];
+                [enc setBuffer:next_ln.buf offset:next_ln.offset atIndex:4];
+                [enc setBuffer:(is_final ? df_c16 : df_h) offset:0 atIndex:5];
+                [enc setBuffer:(is_final ? df_h : df_c16) offset:0 atIndex:6];
+                [enc setBuffer:buf_act_sc offset:0 atIndex:7];
+                [enc setBytes:fa length:sizeof(fa) atIndex:8];
+                [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(416, 1, 1)];
+            } else if (use_df_w4a8) {
                 uint32_t df_dsk = df_h512 ? 4u : (df_g256 ? 8u : 16u);
                 encode_w4a8_sk_raw(enc, df_mact, 0, buf_act_sc, 0, dl.mlp_down, 0, B, MG_HIDDEN, MG_INTERMEDIATE, df_dsk);
                 barrier();
@@ -1425,32 +1553,28 @@ struct GlimmerEngine::Impl {
             barrier();
         }
 
-        // 3. Final norm on rows 1..15 (padded to 16 rows in df_x[1..16] for W4A8!) -> df_h[0..15]
-        const bool lm_is_h512 = (lm_use.dtype == MGQ_I4_H512 || lm_use.dtype == MGQ_I8_H512);
-        const bool sel_is_h512 = (df_sel_proj.dtype == MGQ_I8_H512);
-        const bool lm_is_g256 = (lm_use.dtype == MGQ_I4_G256 || lm_use.dtype == MGQ_I8_G256);
-        const bool sel_is_g256 = (df_sel_proj.dtype == MGQ_I8_G256);
-        const bool use_lm_w4a8 = (use_df_w4a8 && (lm_is_h512 == sel_is_h512) && (lm_is_g256 == sel_is_g256) &&
-                                  (df_sel_proj.dtype == MGQ_I8_G128 || df_sel_proj.dtype == MGQ_I8_G256 || df_sel_proj.dtype == MGQ_I8_H512));
-        if (use_lm_w4a8) {
-            MgNormArgs na{MG_HIDDEN, B, MG_RMS_EPS, MG_POST_NORM_EPS, 0u};
-            [enc setComputePipelineState:(lm_is_h512 ? pso_rms_norm_i8_h512 : (lm_is_g256 ? pso_rms_norm_i8_g256 : pso_rms_norm_i8))];
-            [enc setBuffer:df_x offset:(NSUInteger)MG_HIDDEN * 2 atIndex:0];
-            [enc setBuffer:df_norm.buf offset:df_norm.offset atIndex:1];
-            [enc setBuffer:df_h offset:0 atIndex:2];
-            [enc setBuffer:buf_act_sc offset:0 atIndex:3];
-            [enc setBytes:&na length:sizeof(na) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(lm_is_h512 ? 512 : 256, 1, 1)];
-        } else {
-            MgNormArgs na{MG_HIDDEN, B1, MG_RMS_EPS, MG_POST_NORM_EPS, 0u};
-            [enc setComputePipelineState:pso_rms_norm];
-            [enc setBuffer:df_x offset:(NSUInteger)MG_HIDDEN * 2 atIndex:0];
-            [enc setBuffer:df_norm.buf offset:df_norm.offset atIndex:1];
-            [enc setBuffer:df_h offset:0 atIndex:2];
-            [enc setBytes:&na length:sizeof(na) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(B1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        // 3. Final norm on rows 1..15 (skipped when Wave 23B already fused it into L4 mlp_down!)
+        if (!df_fused_final_norm) {
+            if (use_lm_w4a8) {
+                MgNormArgs na{MG_HIDDEN, B, MG_RMS_EPS, MG_POST_NORM_EPS, 0u};
+                [enc setComputePipelineState:(lm_is_h512 ? pso_rms_norm_i8_h512 : (lm_is_g256 ? pso_rms_norm_i8_g256 : pso_rms_norm_i8))];
+                [enc setBuffer:df_x offset:(NSUInteger)MG_HIDDEN * 2 atIndex:0];
+                [enc setBuffer:df_norm.buf offset:df_norm.offset atIndex:1];
+                [enc setBuffer:df_h offset:0 atIndex:2];
+                [enc setBuffer:buf_act_sc offset:0 atIndex:3];
+                [enc setBytes:&na length:sizeof(na) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(lm_is_h512 ? 416 : 256, 1, 1)];
+            } else {
+                MgNormArgs na{MG_HIDDEN, B1, MG_RMS_EPS, MG_POST_NORM_EPS, 0u};
+                [enc setComputePipelineState:pso_rms_norm];
+                [enc setBuffer:df_x offset:(NSUInteger)MG_HIDDEN * 2 atIndex:0];
+                [enc setBuffer:df_norm.buf offset:df_norm.offset atIndex:1];
+                [enc setBuffer:df_h offset:0 atIndex:2];
+                [enc setBytes:&na length:sizeof(na) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(B1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+            barrier();
         }
-        barrier();
 
         // 4. Shared target LM head (Wave 20: Direct BF16 on H512 -> 2x less logit DRAM!) + candidate selector proj CONCURRENTLY!
         {
@@ -1605,9 +1729,10 @@ struct GlimmerEngine::Impl {
         const NSUInteger kDfQSk   = (NSUInteger)sk_qkv * M_pad * 4096ULL * sizeof(float);
         const NSUInteger kDfKvSk  = (NSUInteger)sk_qkv * M_pad * 1024ULL * sizeof(float);
         const NSUInteger kDfMlpSk = (NSUInteger)sk_mlp * M_pad * MG_INTERMEDIATE * sizeof(float);
+        const bool df_batch_fuse = df_batch_h512 && !(getenv("MG_DF_FUSE") && atoi(getenv("MG_DF_FUSE")) == 0);
         for (int li = 0; li < 5; ++li) {
             const auto& dl = df_layers[li];
-            {
+            if (!df_batch_fuse || li == 0) {
                 MgNormArgs na{MG_HIDDEN, M_tot, MG_RMS_EPS, MG_POST_NORM_EPS, 0u};
                 if (df_batch_w4a8) {
                     [enc setComputePipelineState:(df_batch_h512 ? pso_rms_norm_bf16_i8_h512 : pso_rms_norm_bf16_i8_g256)];
@@ -1624,9 +1749,9 @@ struct GlimmerEngine::Impl {
                     [enc setBuffer:df_h offset:0 atIndex:2];
                     [enc setBytes:&na length:sizeof(na) atIndex:3];
                 }
-                [enc dispatchThreadgroups:MTLSizeMake(M_tot, 1, 1) threadsPerThreadgroup:MTLSizeMake(df_batch_h512 ? 512 : 256, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(M_tot, 1, 1) threadsPerThreadgroup:MTLSizeMake(df_batch_h512 ? 416 : 256, 1, 1)];
+                barrier();
             }
-            barrier();
 
             if (df_direct) {
                 encode_h512_pf(enc, df_c16, 0, buf_act_sc, 0, dl.aconv_proj, df_dyn, 0, M_tot, 1664u, MG_HIDDEN);
@@ -1647,7 +1772,7 @@ struct GlimmerEngine::Impl {
                 [enc setBuffer:buf_act_sc offset:0 atIndex:4];
                 [enc setBytes:&M_tot length:sizeof(M_tot) atIndex:5];
                 if (df_batch_h512) {
-                    [enc dispatchThreadgroups:MTLSizeMake(M_tot, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+                    [enc dispatchThreadgroups:MTLSizeMake(M_tot, 1, 1) threadsPerThreadgroup:MTLSizeMake(416, 1, 1)];
                 } else {
                     [enc dispatchThreadgroups:MTLSizeMake(((MG_HIDDEN >> 8) + 7u) / 8u, M_tot, 1)
                         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -1730,37 +1855,62 @@ struct GlimmerEngine::Impl {
             }
             barrier();
 
-            for (int s = 0; s < K; ++s) {
-                if (df_batch_w4a8 && !df_batch_h512) {
-                    DfAttnArgsHost aa{pos0s[s], sm_scale, (uint32_t)(s * 16), M_tot};
-                    [enc setComputePipelineState:pso_df_attn_i8_g256];
+            if (df_batch_h512) {
+                // Wave 23B: 0B-SRAM NAX execution_simdgroup Split-K df_attn for all K Swarm slots concurrently!
+                const NSUInteger po_slot_bytes = 16ULL * 32ULL * max_splits * MG_HEAD_DIM * sizeof(float);
+                const NSUInteger pm_slot_bytes = 16ULL * 32ULL * max_splits * sizeof(float);
+                for (int s = 0; s < K; ++s) {
+                    const uint32_t df_eff = std::min(pos0s[s] + 16u, MG_SLIDING_WINDOW);
+                    const uint32_t df_sp  = std::min(max_splits, (df_eff >= 512u) ? 8u : ((df_eff >= 128u) ? 4u : 2u));
+                    DfAttnNaxArgsHost na{pos0s[s], df_sp, sm_scale};
+                    [enc setComputePipelineState:pso_df_attn_nax_split];
                     [enc setBuffer:df_q           offset:(NSUInteger)s * 16ULL * 4096ULL * 2 atIndex:0];
                     [enc setBuffer:kc_ptrs[s][li] offset:0 atIndex:1];
                     [enc setBuffer:vc_ptrs[s][li] offset:0 atIndex:2];
-                    [enc setBuffer:df_attn_out    offset:(NSUInteger)s * 16ULL * 4096ULL atIndex:3];
-                    [enc setBuffer:buf_act_sc     offset:0 atIndex:4];
-                    [enc setBytes:&aa length:sizeof(aa) atIndex:5];
-                    [enc dispatchThreadgroups:MTLSizeMake(16u, 16u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                } else {
-                    DfAttnArgsHost aa{pos0s[s], sm_scale};
-                    [enc setComputePipelineState:pso_df_attn];
-                    [enc setBuffer:df_q        offset:(NSUInteger)s * 16ULL * 4096ULL * 2 atIndex:0];
-                    [enc setBuffer:kc_ptrs[s][li] offset:0 atIndex:1];
-                    [enc setBuffer:vc_ptrs[s][li] offset:0 atIndex:2];
-                    [enc setBuffer:df_attn_out offset:(NSUInteger)s * 16ULL * 4096ULL * 2 atIndex:3];
-                    [enc setBytes:&aa length:sizeof(aa) atIndex:4];
-                    [enc dispatchThreadgroups:MTLSizeMake(32u, 16u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    [enc setBuffer:buf_part_o     offset:(NSUInteger)s * po_slot_bytes atIndex:3];
+                    [enc setBuffer:buf_part_m     offset:(NSUInteger)s * pm_slot_bytes atIndex:4];
+                    [enc setBuffer:buf_part_l     offset:(NSUInteger)s * pm_slot_bytes atIndex:5];
+                    [enc setBytes:&na length:sizeof(na) atIndex:6];
+                    [enc dispatchThreadgroups:MTLSizeMake(8u, 1u, df_sp) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 }
-            }
-            barrier();
-            if (df_batch_h512) {
-                uint32_t dr[2] = {4096u, M_tot};
-                [enc setComputePipelineState:pso_quant_bf16_i8_h512];
-                [enc setBuffer:df_attn_out offset:0 atIndex:0];
-                [enc setBuffer:df_c16 offset:0 atIndex:1];
-                [enc setBuffer:buf_act_sc offset:0 atIndex:2];
-                [enc setBytes:dr length:sizeof(dr) atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake(M_tot, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+                barrier();
+                for (int s = 0; s < K; ++s) {
+                    const uint32_t df_eff = std::min(pos0s[s] + 16u, MG_SLIDING_WINDOW);
+                    const uint32_t df_sp  = std::min(max_splits, (df_eff >= 512u) ? 8u : ((df_eff >= 128u) ? 4u : 2u));
+                    DfAttnNaxArgsHost na{pos0s[s], df_sp, sm_scale};
+                    [enc setComputePipelineState:pso_df_attn_reduce_i8_h512];
+                    [enc setBuffer:buf_part_o offset:(NSUInteger)s * po_slot_bytes atIndex:0];
+                    [enc setBuffer:buf_part_m offset:(NSUInteger)s * pm_slot_bytes atIndex:1];
+                    [enc setBuffer:buf_part_l offset:(NSUInteger)s * pm_slot_bytes atIndex:2];
+                    [enc setBuffer:df_c16     offset:(NSUInteger)s * 16ULL * 4096ULL atIndex:3];
+                    [enc setBuffer:buf_act_sc offset:(NSUInteger)s * 16ULL * sizeof(float) atIndex:4];
+                    [enc setBytes:&na length:sizeof(na) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(16u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+                barrier();
+            } else {
+                for (int s = 0; s < K; ++s) {
+                    if (df_batch_w4a8 && !df_batch_h512) {
+                        DfAttnArgsHost aa{pos0s[s], sm_scale, (uint32_t)(s * 16), M_tot};
+                        [enc setComputePipelineState:pso_df_attn_i8_g256];
+                        [enc setBuffer:df_q           offset:(NSUInteger)s * 16ULL * 4096ULL * 2 atIndex:0];
+                        [enc setBuffer:kc_ptrs[s][li] offset:0 atIndex:1];
+                        [enc setBuffer:vc_ptrs[s][li] offset:0 atIndex:2];
+                        [enc setBuffer:df_attn_out    offset:(NSUInteger)s * 16ULL * 4096ULL atIndex:3];
+                        [enc setBuffer:buf_act_sc     offset:0 atIndex:4];
+                        [enc setBytes:&aa length:sizeof(aa) atIndex:5];
+                        [enc dispatchThreadgroups:MTLSizeMake(16u, 16u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    } else {
+                        DfAttnArgsHost aa{pos0s[s], sm_scale};
+                        [enc setComputePipelineState:pso_df_attn];
+                        [enc setBuffer:df_q        offset:(NSUInteger)s * 16ULL * 4096ULL * 2 atIndex:0];
+                        [enc setBuffer:kc_ptrs[s][li] offset:0 atIndex:1];
+                        [enc setBuffer:vc_ptrs[s][li] offset:0 atIndex:2];
+                        [enc setBuffer:df_attn_out offset:(NSUInteger)s * 16ULL * 4096ULL * 2 atIndex:3];
+                        [enc setBytes:&aa length:sizeof(aa) atIndex:4];
+                        [enc dispatchThreadgroups:MTLSizeMake(32u, 16u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    }
+                }
                 barrier();
             }
 
@@ -1774,6 +1924,21 @@ struct GlimmerEngine::Impl {
                 run_df_lin(df_attn_out, dl.o_proj, df_o, MG_HIDDEN, 4096u, sk_d);
             }
             barrier();
+            if (df_batch_fuse) {
+                uint32_t cf[2] = {M_tot, 1u};
+                [enc setComputePipelineState:pso_df_conv_finish_norm_i8_h512_batch];
+                [enc setBuffer:df_x offset:0 atIndex:0];
+                [enc setBuffer:df_o offset:0 atIndex:1];
+                [enc setBuffer:df_dyn offset:0 atIndex:2];
+                [enc setBuffer:dl.aconv_base.buf offset:dl.aconv_base.offset atIndex:3];
+                [enc setBuffer:dl.post_attn_ln.buf offset:dl.post_attn_ln.offset atIndex:4];
+                [enc setBuffer:df_h offset:0 atIndex:5];
+                [enc setBuffer:df_c16 offset:0 atIndex:6];
+                [enc setBuffer:buf_act_sc offset:0 atIndex:7];
+                [enc setBytes:cf length:sizeof(cf) atIndex:8];
+                [enc dispatchThreadgroups:MTLSizeMake(M_tot, 1, 1) threadsPerThreadgroup:MTLSizeMake(416, 1, 1)];
+                barrier();
+            } else {
             for (int s = 0; s < K; ++s) {
                 [enc setComputePipelineState:pso_df_conv_finish];
                 [enc setBuffer:df_x   offset:(NSUInteger)s * 16ULL * MG_HIDDEN * 2 atIndex:0];
@@ -1802,9 +1967,10 @@ struct GlimmerEngine::Impl {
                     [enc setBuffer:df_h offset:0 atIndex:2];
                     [enc setBytes:&na length:sizeof(na) atIndex:3];
                 }
-                [enc dispatchThreadgroups:MTLSizeMake(M_tot, 1, 1) threadsPerThreadgroup:MTLSizeMake(df_batch_h512 ? 512 : 256, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(M_tot, 1, 1) threadsPerThreadgroup:MTLSizeMake(df_batch_h512 ? 416 : 256, 1, 1)];
             }
             barrier();
+            }
 
             if (df_direct) {
                 encode_h512_pf(enc, df_c16, 0, buf_act_sc, 0, dl.mconv_proj, df_dyn, 0, M_tot, 1664u, MG_HIDDEN);
@@ -1825,7 +1991,7 @@ struct GlimmerEngine::Impl {
                 [enc setBuffer:buf_act_sc offset:0 atIndex:4];
                 [enc setBytes:&M_tot length:sizeof(M_tot) atIndex:5];
                 if (df_batch_h512) {
-                    [enc dispatchThreadgroups:MTLSizeMake(M_tot, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+                    [enc dispatchThreadgroups:MTLSizeMake(M_tot, 1, 1) threadsPerThreadgroup:MTLSizeMake(416, 1, 1)];
                 } else {
                     [enc dispatchThreadgroups:MTLSizeMake(((MG_HIDDEN >> 8) + 7u) / 8u, M_tot, 1)
                         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -1918,20 +2084,38 @@ struct GlimmerEngine::Impl {
                 run_df_lin(df_mact, dl.mlp_down, df_o, MG_HIDDEN, MG_INTERMEDIATE, sk_dm);
             }
             barrier();
-            for (int s = 0; s < K; ++s) {
-                [enc setComputePipelineState:pso_df_conv_finish];
-                [enc setBuffer:df_x   offset:(NSUInteger)s * 16ULL * MG_HIDDEN * 2 atIndex:0];
-                [enc setBuffer:df_o   offset:(NSUInteger)s * 16ULL * MG_HIDDEN * 2 atIndex:1];
-                [enc setBuffer:df_dyn offset:(NSUInteger)s * 16ULL * 1664ULL * 2   atIndex:2];
+            if (df_batch_fuse) {
+                const bool last_df = (li == 4);
+                const WeightView& next_w = last_df ? df_norm : df_layers[li + 1].input_ln;
+                uint32_t cf[2] = {M_tot, last_df ? 0u : 1u};
+                [enc setComputePipelineState:pso_df_conv_finish_norm_i8_h512_batch];
+                [enc setBuffer:df_x offset:0 atIndex:0];
+                [enc setBuffer:df_o offset:0 atIndex:1];
+                [enc setBuffer:df_dyn offset:0 atIndex:2];
                 [enc setBuffer:dl.mconv_base.buf offset:dl.mconv_base.offset atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake((MG_HIDDEN + 63) / 64, 4u, 1)
-                    threadsPerThreadgroup:MTLSizeMake(64, 4, 1)];
+                [enc setBuffer:next_w.buf offset:next_w.offset atIndex:4];
+                [enc setBuffer:(last_df ? df_c16 : df_h) offset:0 atIndex:5];
+                [enc setBuffer:(last_df ? df_h : df_c16) offset:0 atIndex:6];
+                [enc setBuffer:buf_act_sc offset:0 atIndex:7];
+                [enc setBytes:cf length:sizeof(cf) atIndex:8];
+                [enc dispatchThreadgroups:MTLSizeMake(M_tot, 1, 1) threadsPerThreadgroup:MTLSizeMake(416, 1, 1)];
+                barrier();
+            } else {
+                for (int s = 0; s < K; ++s) {
+                    [enc setComputePipelineState:pso_df_conv_finish];
+                    [enc setBuffer:df_x   offset:(NSUInteger)s * 16ULL * MG_HIDDEN * 2 atIndex:0];
+                    [enc setBuffer:df_o   offset:(NSUInteger)s * 16ULL * MG_HIDDEN * 2 atIndex:1];
+                    [enc setBuffer:df_dyn offset:(NSUInteger)s * 16ULL * 1664ULL * 2   atIndex:2];
+                    [enc setBuffer:dl.mconv_base.buf offset:dl.mconv_base.offset atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake((MG_HIDDEN + 63) / 64, 4u, 1)
+                        threadsPerThreadgroup:MTLSizeMake(64, 4, 1)];
+                }
+                barrier();
             }
-            barrier();
         }
 
         // 3. Final norm on all M_tot rows -> df_h (+ I8_H512/G256 quant when df_batch_w4a8!)
-        {
+        if (!df_batch_fuse) {
             MgNormArgs na{MG_HIDDEN, M_tot, MG_RMS_EPS, MG_POST_NORM_EPS, 0u};
             if (df_batch_w4a8) {
                 [enc setComputePipelineState:(df_batch_h512 ? pso_rms_norm_i8_h512 : pso_rms_norm_i8_g256)];
@@ -1947,9 +2131,9 @@ struct GlimmerEngine::Impl {
                 [enc setBuffer:df_h offset:0 atIndex:2];
                 [enc setBytes:&na length:sizeof(na) atIndex:3];
             }
-            [enc dispatchThreadgroups:MTLSizeMake(M_tot, 1, 1) threadsPerThreadgroup:MTLSizeMake(df_batch_h512 ? 512 : 256, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(M_tot, 1, 1) threadsPerThreadgroup:MTLSizeMake(df_batch_h512 ? 416 : 256, 1, 1)];
+            barrier();
         }
-        barrier();
 
         // 4. Batched lm_head_draft (Wave 20: BF16 -> -414 MB DRAM on C=32!) + df_sel_proj concurrently!
         const bool batch_lm_bf16 = df_direct || (df_batch_w4a8 && df_batch_h512);
@@ -2459,12 +2643,15 @@ bool GlimmerEngine::init(const std::string& model_dir,
         impl_->pso_rms_norm_bf16_i8 = impl_->make_pso("mg_rms_norm_bf16_i8");
         impl_->pso_rms_norm_bf16_i8_g256 = impl_->make_pso("mg_rms_norm_bf16_i8_g256");
         impl_->pso_rms_norm_bf16_i8_h512 = impl_->make_pso("mg_rms_norm_bf16_i8_h512");
+        impl_->pso_touch_slab     = impl_->make_pso("mg_touch_slab");
         impl_->pso_post_add_pre   = impl_->make_pso("mg_post_norm_add_pre_norm");
         impl_->pso_post_add_pre_i8 = impl_->make_pso("mg_post_norm_add_pre_norm_i8");
         impl_->pso_post_add_pre_i8_g256 = impl_->make_pso("mg_post_norm_add_pre_norm_i8_g256");
         impl_->pso_post_add_pre_i8_h512 = impl_->make_pso("mg_post_norm_add_pre_norm_i8_h512");
+        impl_->pso_post_add_pre_i8_h512_tap = impl_->make_pso("mg_post_norm_add_pre_norm_i8_h512_tap");
         impl_->pso_sk_post_add_pre_i8_g256 = impl_->make_pso("mg_sk_reduce_post_add_pre_i8_g256");
         impl_->pso_sk_post_add_pre_i8_h512 = impl_->make_pso("mg_sk_reduce_post_add_pre_i8_h512");
+        impl_->pso_sk_post_add_pre_i8_h512_tap = impl_->make_pso("mg_sk_reduce_post_add_pre_i8_h512_tap");
         impl_->pso_quant_i8_g256_row = impl_->make_pso("mg_quant_i8_g256_row");
         impl_->pso_quant_i8_g128_row = impl_->make_pso("mg_quant_i8_g128_row");
         impl_->pso_quant_i8_h512_row = impl_->make_pso("mg_quant_i8_h512_row");
@@ -2477,6 +2664,7 @@ bool GlimmerEngine::init(const std::string& model_dir,
         impl_->pso_w8a8_h512_gemv_swiglu = impl_->make_pso("mg_w8a8_h512_gemv_swiglu");
         impl_->pso_w8a8_h512_gemv = impl_->make_pso("mg_w8a8_h512_gemv");
         impl_->pso_w8a8_h512_lm_head = impl_->make_pso("mg_w8a8_h512_lm_head");
+        impl_->pso_w8a8_h512_lm_head_argmax_p1 = impl_->make_pso("mg_w8a8_h512_lm_head_argmax_p1");
         impl_->pso_w4a8_g256_gemv = impl_->make_pso("mg_w4a8_g256_gemv");
         impl_->pso_w4a8_g256_gemv_swiglu = impl_->make_pso("mg_w4a8_g256_gemv_swiglu");
         impl_->pso_w8a8_g256_gemv = impl_->make_pso("mg_w8a8_g256_gemv");
@@ -2607,6 +2795,10 @@ bool GlimmerEngine::init(const std::string& model_dir,
         impl_->pso_df_conv_finish = impl_->make_pso("mg_df_conv_finish_add");
         impl_->pso_sk_df_qk_rope_kv = impl_->make_pso("mg_sk_reduce_df_qk_norm_rope_kv");
         impl_->pso_sk_df_conv_finish = impl_->make_pso("mg_sk_reduce_df_conv_finish_add");
+        impl_->pso_sk_df_fc_norm_i8_h512 = impl_->make_pso("mg_sk_reduce_df_fc_norm_i8_h512");
+        impl_->pso_sk_df_conv_prep_i8_h512 = impl_->make_pso("mg_sk_df_conv_prep_i8_h512");
+        impl_->pso_sk_df_conv_finish_norm_i8_h512 = impl_->make_pso("mg_sk_df_conv_finish_norm_i8_h512");
+        impl_->pso_df_conv_finish_norm_i8_h512_batch = impl_->make_pso("mg_df_conv_finish_norm_i8_h512_batch");
         impl_->pso_df_attn        = impl_->make_pso("mg_df_attn");
         impl_->pso_df_attn_i8     = impl_->make_pso("mg_df_attn_i8");
         impl_->pso_df_attn_i8_g256 = impl_->make_pso("mg_df_attn_i8_g256");
@@ -2652,9 +2844,23 @@ bool GlimmerEngine::init(const std::string& model_dir,
                    model_dir.c_str(), total_bytes / (1024.0*1024.0*1024.0));
             int fd = open(model_dir.c_str(), O_RDONLY);
             if (fd < 0) { perror("open mgq4"); return false; }
+            fcntl(fd, F_NOCACHE, 1);
 
             id<MTLBuffer> mb = [impl_->dev newBufferWithLength:total_bytes options:MTLResourceStorageModeShared];
             if (!mb) { fprintf(stderr, "[glimmer] Failed to alloc %.2f GiB MTLBuffer\n", total_bytes / 1073741824.0); close(fd); return false; }
+
+            // Wave 23A: GPU 16 KiB UltraFusion page-striping across all 80 cores / both dies before pread!
+            if (!(getenv("MG_NO_TOUCH") && atoi(getenv("MG_NO_TOUCH")) != 0)) {
+                uint32_t n_pages = (uint32_t)((total_bytes + 16383ULL) / 16384ULL);
+                id<MTLCommandBuffer> tcb = [impl_->queue commandBuffer];
+                id<MTLComputeCommandEncoder> tenc = [tcb computeCommandEncoder];
+                [tenc setComputePipelineState:impl_->pso_touch_slab];
+                [tenc setBuffer:mb offset:0 atIndex:0];
+                [tenc setBytes:&n_pages length:sizeof(n_pages) atIndex:1];
+                [tenc dispatchThreadgroups:MTLSizeMake((n_pages + 255u) / 256u, 1, 1)
+                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [tenc endEncoding]; [tcb commit]; [tcb waitUntilCompleted];
+            }
 
             // Multi-threaded parallel pread into native MTLBuffer (~1.0s for 17 GiB!)
             uint8_t* dst = (uint8_t*)mb.contents;
@@ -2816,9 +3022,21 @@ bool GlimmerEngine::load_drafter(const std::string& drafter_path) {
         size_t total_bytes = (size_t)st.st_size;
         int fd = open(drafter_path.c_str(), O_RDONLY);
         if (fd < 0) { perror("open drafter"); return false; }
+        fcntl(fd, F_NOCACHE, 1);
 
         id<MTLBuffer> mb = [impl_->dev newBufferWithLength:total_bytes options:MTLResourceStorageModeShared];
         if (!mb) { close(fd); return false; }
+        if (!(getenv("MG_NO_TOUCH") && atoi(getenv("MG_NO_TOUCH")) != 0)) {
+            uint32_t n_pages = (uint32_t)((total_bytes + 16383ULL) / 16384ULL);
+            id<MTLCommandBuffer> tcb = [impl_->queue commandBuffer];
+            id<MTLComputeCommandEncoder> tenc = [tcb computeCommandEncoder];
+            [tenc setComputePipelineState:impl_->pso_touch_slab];
+            [tenc setBuffer:mb offset:0 atIndex:0];
+            [tenc setBytes:&n_pages length:sizeof(n_pages) atIndex:1];
+            [tenc dispatchThreadgroups:MTLSizeMake((n_pages + 255u) / 256u, 1, 1)
+                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [tenc endEncoding]; [tcb commit]; [tcb waitUntilCompleted];
+        }
         uint8_t* dst = (uint8_t*)mb.contents;
         const int nthr = 8;
         const size_t chunk_sz = (total_bytes + nthr - 1) / nthr;
@@ -3045,7 +3263,7 @@ uint32_t GlimmerEngine::forward_tokens(const std::vector<uint32_t>& tokens,
                     [enc setBuffer:impl_->buf_xnorm offset:0 atIndex:2];
                     [enc setBuffer:impl_->buf_act_sc offset:0 atIndex:3];
                     [enc setBytes:&na length:sizeof(na) atIndex:4];
-                    [enc dispatchThreadgroups:MTLSizeMake(chunk, 1, 1) threadsPerThreadgroup:MTLSizeMake(m1_is_h512 ? 512 : 256, 1, 1)];
+                    [enc dispatchThreadgroups:MTLSizeMake(chunk, 1, 1) threadsPerThreadgroup:MTLSizeMake(m1_is_h512 ? 416 : 256, 1, 1)];
                 } else {
                     [enc setComputePipelineState:impl_->pso_rms_norm];
                     [enc setBuffer:impl_->buf_h offset:0 atIndex:0];
@@ -3185,7 +3403,7 @@ uint32_t GlimmerEngine::forward_tokens(const std::vector<uint32_t>& tokens,
                             [enc setBuffer:impl_->buf_xnorm offset:0 atIndex:1];
                             [enc setBuffer:impl_->buf_act_sc offset:0 atIndex:2];
                             [enc setBytes:dr length:sizeof(dr) atIndex:3];
-                            [enc dispatchThreadgroups:MTLSizeMake(chunk, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+                            [enc dispatchThreadgroups:MTLSizeMake(chunk, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                         }
                     } else {
                         uint32_t splits = (eff_len >= 512) ? (lk.is_sliding ? 4u : 16u) : (eff_len >= 64 ? 4u : 1u);
@@ -3241,7 +3459,7 @@ uint32_t GlimmerEngine::forward_tokens(const std::vector<uint32_t>& tokens,
                     [enc setBuffer:impl_->buf_act_sc offset:0 atIndex:2];
                     [enc setBytes:dr length:sizeof(dr) atIndex:3];
                     if (m1_is_h512) {
-                        [enc dispatchThreadgroups:MTLSizeMake(chunk, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+                        [enc dispatchThreadgroups:MTLSizeMake(chunk, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     } else {
                         [enc dispatchThreadgroups:MTLSizeMake(((MG_Q_DIM >> 8) + 7) / 8, chunk, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     }
@@ -3266,7 +3484,7 @@ uint32_t GlimmerEngine::forward_tokens(const std::vector<uint32_t>& tokens,
                         [enc setBuffer:impl_->buf_xnorm offset:0 atIndex:4];
                         [enc setBuffer:impl_->buf_act_sc offset:0 atIndex:5];
                         [enc setBytes:&na length:sizeof(na) atIndex:6];
-                        [enc dispatchThreadgroups:MTLSizeMake(chunk, 1, 1) threadsPerThreadgroup:MTLSizeMake(m1_is_h512 ? 512 : 256, 1, 1)];
+                        [enc dispatchThreadgroups:MTLSizeMake(chunk, 1, 1) threadsPerThreadgroup:MTLSizeMake(m1_is_h512 ? 416 : 256, 1, 1)];
                     } else {
                         [enc setComputePipelineState:impl_->pso_post_add_pre];
                         [enc setBuffer:impl_->buf_h offset:0 atIndex:0];
@@ -3393,21 +3611,39 @@ uint32_t GlimmerEngine::forward_tokens(const std::vector<uint32_t>& tokens,
                 barrier();
                 st_mark(8); // MLP Down GEMM
 
-                // Fused post_feedforward_layernorm + residual add + next pre-norm (or final plain norm on L51)
+                // Fused post_feedforward_layernorm + residual add + optional DFlash-2 tap + next pre-norm (or final plain norm on L51)
+                int pf_tidx = need_df_ctx ? Impl::tap_index_for_layer(l) : -1;
+                bool pf_fused_tap = false;
                 {
                     bool last_l = (l == MG_LAYERS - 1);
                     const WeightView& next_pre = last_l ? impl_->final_norm : impl_->layers[l + 1].input_ln;
                     MgNormArgs na{MG_HIDDEN, chunk, MG_RMS_EPS, MG_POST_NORM_EPS, last_l ? 0u : 1u};
                     if (m1_w4a8 || pf_w4a8) {
-                        [enc setComputePipelineState:(m1_is_h512 ? impl_->pso_post_add_pre_i8_h512 : ((m1_is_g256 || pf_w4a8) ? impl_->pso_post_add_pre_i8_g256 : impl_->pso_post_add_pre_i8))];
-                        [enc setBuffer:impl_->buf_h offset:0 atIndex:0];
-                        [enc setBuffer:impl_->buf_upd offset:0 atIndex:1];
-                        [enc setBuffer:lw.post_ffn_ln.buf offset:lw.post_ffn_ln.offset atIndex:2];
-                        [enc setBuffer:next_pre.buf offset:next_pre.offset atIndex:3];
-                        [enc setBuffer:impl_->buf_xnorm offset:0 atIndex:4];
-                        [enc setBuffer:impl_->buf_act_sc offset:0 atIndex:5];
-                        [enc setBytes:&na length:sizeof(na) atIndex:6];
-                        [enc dispatchThreadgroups:MTLSizeMake(chunk, 1, 1) threadsPerThreadgroup:MTLSizeMake(m1_is_h512 ? 512 : 256, 1, 1)];
+                        if (m1_is_h512 && pf_tidx >= 0) {
+                            uint32_t ti = (uint32_t)pf_tidx;
+                            [enc setComputePipelineState:impl_->pso_post_add_pre_i8_h512_tap];
+                            [enc setBuffer:impl_->buf_h offset:0 atIndex:0];
+                            [enc setBuffer:impl_->buf_upd offset:0 atIndex:1];
+                            [enc setBuffer:lw.post_ffn_ln.buf offset:lw.post_ffn_ln.offset atIndex:2];
+                            [enc setBuffer:next_pre.buf offset:next_pre.offset atIndex:3];
+                            [enc setBuffer:impl_->buf_xnorm offset:0 atIndex:4];
+                            [enc setBuffer:impl_->buf_act_sc offset:0 atIndex:5];
+                            [enc setBytes:&na length:sizeof(na) atIndex:6];
+                            [enc setBuffer:impl_->df_taps offset:0 atIndex:7];
+                            [enc setBytes:&ti length:sizeof(ti) atIndex:8];
+                            [enc dispatchThreadgroups:MTLSizeMake(chunk, 1, 1) threadsPerThreadgroup:MTLSizeMake(416, 1, 1)];
+                            pf_fused_tap = true;
+                        } else {
+                            [enc setComputePipelineState:(m1_is_h512 ? impl_->pso_post_add_pre_i8_h512 : ((m1_is_g256 || pf_w4a8) ? impl_->pso_post_add_pre_i8_g256 : impl_->pso_post_add_pre_i8))];
+                            [enc setBuffer:impl_->buf_h offset:0 atIndex:0];
+                            [enc setBuffer:impl_->buf_upd offset:0 atIndex:1];
+                            [enc setBuffer:lw.post_ffn_ln.buf offset:lw.post_ffn_ln.offset atIndex:2];
+                            [enc setBuffer:next_pre.buf offset:next_pre.offset atIndex:3];
+                            [enc setBuffer:impl_->buf_xnorm offset:0 atIndex:4];
+                            [enc setBuffer:impl_->buf_act_sc offset:0 atIndex:5];
+                            [enc setBytes:&na length:sizeof(na) atIndex:6];
+                            [enc dispatchThreadgroups:MTLSizeMake(chunk, 1, 1) threadsPerThreadgroup:MTLSizeMake(m1_is_h512 ? 416 : 256, 1, 1)];
+                        }
                     } else {
                         [enc setComputePipelineState:impl_->pso_post_add_pre];
                         [enc setBuffer:impl_->buf_h offset:0 atIndex:0];
@@ -3422,19 +3658,16 @@ uint32_t GlimmerEngine::forward_tokens(const std::vector<uint32_t>& tokens,
                 barrier();
                 st_mark(9); // PostAddPre_FFN
 
-                // Capture DFlash-2 tap only if within final 4096 tokens of prompt
-                if (need_df_ctx) {
-                    int tidx = Impl::tap_index_for_layer(l);
-                    if (tidx >= 0) {
-                        DfTapArgsHost ta{chunk, (uint32_t)tidx};
-                        [enc setComputePipelineState:impl_->pso_df_tap];
-                        [enc setBuffer:impl_->buf_h offset:0 atIndex:0];
-                        [enc setBuffer:impl_->df_taps offset:0 atIndex:1];
-                        [enc setBytes:&ta length:sizeof(ta) atIndex:2];
-                        [enc dispatchThreadgroups:MTLSizeMake(((MG_HIDDEN >> 2) + 63) / 64, (chunk + 3) / 4, 1)
-                            threadsPerThreadgroup:MTLSizeMake(64, 4, 1)];
-                        barrier();
-                    }
+                // Capture DFlash-2 tap only if not already fused into PostAddPre_FFN
+                if (pf_tidx >= 0 && !pf_fused_tap) {
+                    DfTapArgsHost ta{chunk, (uint32_t)pf_tidx};
+                    [enc setComputePipelineState:impl_->pso_df_tap];
+                    [enc setBuffer:impl_->buf_h offset:0 atIndex:0];
+                    [enc setBuffer:impl_->df_taps offset:0 atIndex:1];
+                    [enc setBytes:&ta length:sizeof(ta) atIndex:2];
+                    [enc dispatchThreadgroups:MTLSizeMake(((MG_HIDDEN >> 2) + 63) / 64, (chunk + 3) / 4, 1)
+                        threadsPerThreadgroup:MTLSizeMake(64, 4, 1)];
+                    barrier();
                 }
             }
 
@@ -3442,6 +3675,30 @@ uint32_t GlimmerEngine::forward_tokens(const std::vector<uint32_t>& tokens,
             if (is_last_chunk) {
                 NSUInteger last_row_off = (NSUInteger)(chunk - 1) * MG_HIDDEN * 2;
                 MgGemmArgs la{pf_w4a8 ? chunk : 1u, MG_VOCAB, MG_HIDDEN, 1};
+                if ((m1_w4a8 || pf_w4a8) && m1_is_h512 && !out_logits) {
+                    // Wave 23A: Fused M=1 LM Head + Tile-Argmax (eliminates 1.6 MB logit DRAM + 202K tanh!)
+                    NSUInteger last_i8_off = (NSUInteger)(chunk - 1) * MG_HIDDEN;
+                    const uint32_t gridN = (MG_VOCAB + 15u) / 16u;
+                    const NSUInteger idx_off = (((NSUInteger)gridN * sizeof(float)) + 255ULL) & ~255ULL;
+                    [enc setComputePipelineState:impl_->pso_w8a8_h512_lm_head_argmax_p1];
+                    [enc setBuffer:impl_->buf_xnorm offset:last_i8_off atIndex:0];
+                    [enc setBuffer:impl_->buf_act_sc offset:0 atIndex:1];
+                    [enc setBuffer:impl_->lm_head.buf offset:impl_->lm_head.offset atIndex:2];
+                    [enc setBuffer:impl_->lm_head.buf offset:impl_->lm_head.sb_offset atIndex:3];
+                    [enc setBuffer:impl_->buf_sk_part offset:0 atIndex:4];
+                    [enc setBuffer:impl_->buf_sk_part offset:idx_off atIndex:5];
+                    [enc setBytes:&la length:sizeof(la) atIndex:6];
+                    [enc dispatchThreadgroups:MTLSizeMake(gridN, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    barrier();
+                    uint32_t rg[2] = {1u, gridN};
+                    [enc setComputePipelineState:impl_->pso_argmax_tiles_p2];
+                    [enc setBuffer:impl_->buf_sk_part offset:0 atIndex:0];
+                    [enc setBuffer:impl_->buf_sk_part offset:idx_off atIndex:1];
+                    [enc setBuffer:impl_->buf_out_tok offset:0 atIndex:2];
+                    [enc setBytes:rg length:sizeof(rg) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    if (need_df_ctx) barrier();
+                } else {
                 if (m1_w4a8 || pf_w4a8) {
                     NSUInteger last_i8_off = (NSUInteger)(chunk - 1) * MG_HIDDEN;
                     [enc setComputePipelineState:(m1_is_h512 ? impl_->pso_w8a8_h512_lm_head : ((m1_is_g256 || pf_w4a8) ? impl_->pso_w8a8_g256_lm_head : impl_->pso_w8a8_g128_lm_head))];
@@ -3479,6 +3736,7 @@ uint32_t GlimmerEngine::forward_tokens(const std::vector<uint32_t>& tokens,
                 [enc setBytes:&sa length:sizeof(sa) atIndex:2];
                 [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 if (need_df_ctx) barrier();
+                }
             }
 
             // Update DFlash-2 context KV only for chunks within final 4096 tokens
@@ -4360,6 +4618,16 @@ std::vector<uint32_t> GlimmerEngine::generate_greedy(
                 }
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
                 auto barrier = [&]() { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
+                static const bool v_prof_en = getenv("MG_VERIFY_PROFILE") && atoi(getenv("MG_VERIFY_PROFILE")) != 0;
+                const bool v_prof = v_prof_en && (spec_steps == 5);
+                double vp_ms[12] = {};
+                auto vp_mark = [&](int idx) {
+                    if (!v_prof) return;
+                    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                    vp_ms[idx] += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+                    cb = [impl_->queue commandBufferWithUnretainedReferences];
+                    enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                };
 
                 const bool is32 = (chunk == 32u);
 
@@ -4381,7 +4649,7 @@ std::vector<uint32_t> GlimmerEngine::generate_greedy(
                         [enc setBuffer:impl_->buf_xnorm offset:0 atIndex:2];
                         [enc setBuffer:impl_->buf_act_sc offset:0 atIndex:3];
                         [enc setBytes:&na length:sizeof(na) atIndex:4];
-                        [enc dispatchThreadgroups:MTLSizeMake(chunk, 1, 1) threadsPerThreadgroup:MTLSizeMake(is_h512 ? 512 : 256, 1, 1)];
+                        [enc dispatchThreadgroups:MTLSizeMake(chunk, 1, 1) threadsPerThreadgroup:MTLSizeMake(is_h512 ? 416 : 256, 1, 1)];
                     } else {
                         [enc setComputePipelineState:impl_->pso_rms_norm];
                         [enc setBuffer:impl_->buf_h offset:0 atIndex:0];
@@ -4420,6 +4688,7 @@ std::vector<uint32_t> GlimmerEngine::generate_greedy(
                         impl_->encode_w4a8_sk_raw(enc, impl_->buf_xnorm, 0, impl_->buf_act_sc, 0, lw.k_proj,    2 * kQPartBytes,                chunk, MG_KV_DIM, MG_HIDDEN, kv_sk);
                         impl_->encode_w4a8_sk_raw(enc, impl_->buf_xnorm, 0, impl_->buf_act_sc, 0, lw.v_proj,    2 * kQPartBytes + kKvPartBytes, chunk, MG_KV_DIM, MG_HIDDEN, kv_sk);
                         barrier();
+                        vp_mark(0); // QKV GEMMs
                         // Wave 13: Fused Split-K Reduce(Q/K/V) + QK-Norm + RoPE + KV write CONCURRENTLY with Gate reduce!
                         // Eliminates 156 reduce_bf16 dispatches + 52 MTLBarriers!
                         impl_->encode_sk_reduce_bf16(enc, kQPartBytes, impl_->buf_agate, 0, MG_Q_DIM, MG_HIDDEN, q_sk, false, chunk);
@@ -4456,6 +4725,7 @@ std::vector<uint32_t> GlimmerEngine::generate_greedy(
                                 threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                         }
                         barrier();
+                        vp_mark(1); // QKRoPE+GateRed
                     } else if (!is32) {
                         impl_->encode_q4_sk_raw(enc, impl_->buf_xnorm, 0, lw.q_proj,    0,                              MG_Q_DIM,  MG_HIDDEN, 4u, use_p16);
                         impl_->encode_q4_sk_raw(enc, impl_->buf_xnorm, 0, lw.attn_gate, kQPartBytes,                    MG_Q_DIM,  MG_HIDDEN, 4u, use_p16);
@@ -4517,12 +4787,14 @@ std::vector<uint32_t> GlimmerEngine::generate_greedy(
                     }
                     bool o_from_xnorm = false;
                     {
+                        static const uint32_t env_nax_min = getenv("MG_NAX_ATTN_MIN") ? (uint32_t)std::max(0, atoi(getenv("MG_NAX_ATTN_MIN"))) : 0u;
+                        const uint32_t nax_thresh = (is_h512 && !do_sample) ? env_nax_min : 512u;
                         uint32_t seq_end = pos0 + chunk;
                         uint32_t eff_len = lk.is_sliding ? std::min(seq_end, MG_SLIDING_WINDOW) : seq_end;
-                        bool use_fused_short = (use_w4a8 && !hybrid_od && eff_len < 512u);
-                        bool use_nax_attn = (!use_fused_short && eff_len >= 512u);
+                        bool use_fused_short = (use_w4a8 && !hybrid_od && eff_len < nax_thresh);
+                        bool use_nax_attn = (!use_fused_short && eff_len >= nax_thresh);
                         uint32_t splits = use_fused_short ? (is_h512 ? 0u : (o_g256 ? 256u : 128u))
-                                        : (use_nax_attn ? (eff_len >= 4096u ? 16u : 8u) : (eff_len >= 64u ? 4u : 1u));
+                                        : (use_nax_attn ? (eff_len >= 4096u ? 16u : (eff_len >= 512u ? 8u : (eff_len >= 128u ? 4u : 2u))) : (eff_len >= 64u ? 4u : 1u));
                         MgAttnArgs aa{};
                         aa.rows = chunk; aa.start_pos = pos0; aa.kv_stride = lk.stride;
                         aa.ring_mask = lk.ring_mask; aa.window = lk.is_sliding ? MG_SLIDING_WINDOW : 0u;
@@ -4567,7 +4839,7 @@ std::vector<uint32_t> GlimmerEngine::generate_greedy(
                                 [enc setBuffer:impl_->buf_xnorm offset:0 atIndex:1];
                                 [enc setBuffer:impl_->buf_act_sc offset:0 atIndex:2];
                                 [enc setBytes:dr length:sizeof(dr) atIndex:3];
-                                [enc dispatchThreadgroups:MTLSizeMake(chunk, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+                                [enc dispatchThreadgroups:MTLSizeMake(chunk, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                                 barrier();
                                 o_from_xnorm = true;
                             }
@@ -4604,8 +4876,10 @@ std::vector<uint32_t> GlimmerEngine::generate_greedy(
                         }
                     }
                     if (use_w4a8 && is_h512) {
+                        vp_mark(2); // Attn+QuantO
                         impl_->encode_w4a8_sk_raw(enc, o_from_xnorm ? impl_->buf_xnorm : impl_->buf_attn, 0, impl_->buf_act_sc, 0, lw.o_proj, 0, chunk, MG_HIDDEN, MG_Q_DIM, o_sk);
                         barrier();
+                        vp_mark(3); // O_proj GEMM
                         MgNormArgs na{MG_HIDDEN, chunk, MG_RMS_EPS, MG_POST_NORM_EPS, 1};
                         [enc setComputePipelineState:impl_->pso_sk_post_add_pre_i8_h512];
                         [enc setBuffer:impl_->buf_h offset:0 atIndex:0];
@@ -4618,6 +4892,7 @@ std::vector<uint32_t> GlimmerEngine::generate_greedy(
                         [enc setBytes:&o_sk length:sizeof(o_sk) atIndex:7];
                         [enc dispatchThreadgroups:MTLSizeMake(chunk, 1, 1) threadsPerThreadgroup:MTLSizeMake(416, 1, 1)];
                         barrier();
+                        vp_mark(4); // NormA
                     } else {
                     if (use_w4a8 && !hybrid_od) {
                         impl_->encode_w4a8_sk_raw(enc, impl_->buf_attn, 0, impl_->buf_act_sc, 0, lw.o_proj, 0, chunk, MG_HIDDEN, MG_Q_DIM, o_sk);
@@ -4677,6 +4952,7 @@ std::vector<uint32_t> GlimmerEngine::generate_greedy(
                         impl_->encode_w4a8_sk_raw(enc, impl_->buf_xnorm, 0, impl_->buf_act_sc, 0, lw.mlp_gate, 0, chunk, MG_INTERMEDIATE, MG_HIDDEN, 1u, impl_->buf_mgate, true);
                         impl_->encode_w4a8_sk_raw(enc, impl_->buf_xnorm, 0, impl_->buf_act_sc, 0, lw.mlp_up,   0, chunk, MG_INTERMEDIATE, MG_HIDDEN, 1u, impl_->buf_mup,   true);
                         barrier();
+                        vp_mark(5); // MLP GU
                         uint32_t dr[2] = {MG_INTERMEDIATE, chunk};
                         [enc setComputePipelineState:impl_->pso_swiglu_bf16_i8_h512];
                         [enc setBuffer:impl_->buf_mgate offset:0 atIndex:0];
@@ -4686,6 +4962,7 @@ std::vector<uint32_t> GlimmerEngine::generate_greedy(
                         [enc setBytes:dr length:sizeof(dr) atIndex:4];
                         [enc dispatchThreadgroups:MTLSizeMake(chunk, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
                         barrier();
+                        vp_mark(6); // SwiGLU
                     } else {
                     if (use_w4a8) {
                         impl_->encode_w4a8_sk_raw(enc, impl_->buf_xnorm, 0, impl_->buf_act_sc, 0, lw.mlp_gate, 0,             chunk, MG_INTERMEDIATE, MG_HIDDEN, mlp_sk);
@@ -4753,24 +5030,45 @@ std::vector<uint32_t> GlimmerEngine::generate_greedy(
                         barrier();
                     }
                     }
+                    int tidx = Impl::tap_index_for_layer(l);
+                    bool fused_tap = false;
                     if (use_w4a8 && is_h512) {
                         uint32_t dsk = env_dsk;
                         impl_->encode_w4a8_sk_raw(enc, impl_->buf_mact, 0, impl_->buf_act_sc, 0, lw.mlp_down, 0, chunk, MG_HIDDEN, MG_INTERMEDIATE, dsk);
                         barrier();
+                        vp_mark(7); // Down GEMM
                         bool last_l = (l == MG_LAYERS - 1);
                         const WeightView& next_pre = last_l ? impl_->final_norm : impl_->layers[l + 1].input_ln;
                         MgNormArgs na{MG_HIDDEN, chunk, MG_RMS_EPS, MG_POST_NORM_EPS, last_l ? 0u : 1u};
-                        [enc setComputePipelineState:impl_->pso_sk_post_add_pre_i8_h512];
-                        [enc setBuffer:impl_->buf_h offset:0 atIndex:0];
-                        [enc setBuffer:impl_->buf_sk_part offset:0 atIndex:1];
-                        [enc setBuffer:lw.post_ffn_ln.buf offset:lw.post_ffn_ln.offset atIndex:2];
-                        [enc setBuffer:next_pre.buf offset:next_pre.offset atIndex:3];
-                        [enc setBuffer:impl_->buf_xnorm offset:0 atIndex:4];
-                        [enc setBuffer:impl_->buf_act_sc offset:0 atIndex:5];
-                        [enc setBytes:&na length:sizeof(na) atIndex:6];
-                        [enc setBytes:&dsk length:sizeof(dsk) atIndex:7];
-                        [enc dispatchThreadgroups:MTLSizeMake(chunk, 1, 1) threadsPerThreadgroup:MTLSizeMake(416, 1, 1)];
+                        if (tidx >= 0) {
+                            uint32_t ti = (uint32_t)tidx;
+                            [enc setComputePipelineState:impl_->pso_sk_post_add_pre_i8_h512_tap];
+                            [enc setBuffer:impl_->buf_h offset:0 atIndex:0];
+                            [enc setBuffer:impl_->buf_sk_part offset:0 atIndex:1];
+                            [enc setBuffer:lw.post_ffn_ln.buf offset:lw.post_ffn_ln.offset atIndex:2];
+                            [enc setBuffer:next_pre.buf offset:next_pre.offset atIndex:3];
+                            [enc setBuffer:impl_->buf_xnorm offset:0 atIndex:4];
+                            [enc setBuffer:impl_->buf_act_sc offset:0 atIndex:5];
+                            [enc setBytes:&na length:sizeof(na) atIndex:6];
+                            [enc setBytes:&dsk length:sizeof(dsk) atIndex:7];
+                            [enc setBuffer:impl_->df_taps offset:0 atIndex:8];
+                            [enc setBytes:&ti length:sizeof(ti) atIndex:9];
+                            [enc dispatchThreadgroups:MTLSizeMake(chunk, 1, 1) threadsPerThreadgroup:MTLSizeMake(416, 1, 1)];
+                            fused_tap = true;
+                        } else {
+                            [enc setComputePipelineState:impl_->pso_sk_post_add_pre_i8_h512];
+                            [enc setBuffer:impl_->buf_h offset:0 atIndex:0];
+                            [enc setBuffer:impl_->buf_sk_part offset:0 atIndex:1];
+                            [enc setBuffer:lw.post_ffn_ln.buf offset:lw.post_ffn_ln.offset atIndex:2];
+                            [enc setBuffer:next_pre.buf offset:next_pre.offset atIndex:3];
+                            [enc setBuffer:impl_->buf_xnorm offset:0 atIndex:4];
+                            [enc setBuffer:impl_->buf_act_sc offset:0 atIndex:5];
+                            [enc setBytes:&na length:sizeof(na) atIndex:6];
+                            [enc setBytes:&dsk length:sizeof(dsk) atIndex:7];
+                            [enc dispatchThreadgroups:MTLSizeMake(chunk, 1, 1) threadsPerThreadgroup:MTLSizeMake(416, 1, 1)];
+                        }
                         barrier();
+                        vp_mark(8); // NormF+Tap
                     } else {
                     if (use_w4a8 && !hybrid_od) {
                         uint32_t dsk = d_g256 ? 8u : (is32 ? 12u : 16u);
@@ -4829,8 +5127,7 @@ std::vector<uint32_t> GlimmerEngine::generate_greedy(
                         barrier();
                     }
                     }
-                    int tidx = Impl::tap_index_for_layer(l);
-                    if (tidx >= 0) {
+                    if (tidx >= 0 && !fused_tap) {
                         DfTapArgsHost ta{chunk, (uint32_t)tidx};
                         [enc setComputePipelineState:impl_->pso_df_tap];
                         [enc setBuffer:impl_->buf_h offset:0 atIndex:0];
@@ -4912,6 +5209,12 @@ std::vector<uint32_t> GlimmerEngine::generate_greedy(
                 [enc endEncoding];
                 [cb commit];
                 [cb waitUntilCompleted];
+                if (v_prof) {
+                    vp_ms[9] += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+                    double vtot = 0.0; for (int i = 0; i <= 9; ++i) vtot += vp_ms[i];
+                    printf("[verify_prof M=%u pos=%u] Total=%.2f ms | QKV=%.2f QKRoPE=%.2f Attn=%.2f O=%.2f NormA=%.2f GU=%.2f SwiGLU=%.2f Down=%.2f NormF=%.2f LM=%.2f\n",
+                           chunk, pos0, vtot, vp_ms[0], vp_ms[1], vp_ms[2], vp_ms[3], vp_ms[4], vp_ms[5], vp_ms[6], vp_ms[7], vp_ms[8], vp_ms[9]);
+                }
                 if (pending_draft_cb != nil) {
                     tot_draft_gpu_ms += (pending_draft_cb.GPUEndTime - pending_draft_cb.GPUStartTime) * 1000.0;
                     pending_draft_cb = nil;
@@ -5316,7 +5619,7 @@ std::vector<std::vector<uint32_t>> GlimmerEngine::generate_batch_greedy(
                     [enc setBuffer:impl_->buf_xnorm offset:0 atIndex:2];
                     [enc setBuffer:impl_->buf_act_sc offset:0 atIndex:3];
                     [enc setBytes:&na length:sizeof(na) atIndex:4];
-                    [enc dispatchThreadgroups:MTLSizeMake(M_pad, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+                    [enc dispatchThreadgroups:MTLSizeMake(M_pad, 1, 1) threadsPerThreadgroup:MTLSizeMake(416, 1, 1)];
                     barrier();
                 }
 
@@ -5435,7 +5738,7 @@ std::vector<std::vector<uint32_t>> GlimmerEngine::generate_batch_greedy(
                         [enc setBuffer:impl_->buf_xnorm offset:0 atIndex:1];
                         [enc setBuffer:impl_->buf_act_sc offset:0 atIndex:2];
                         [enc setBytes:dr length:sizeof(dr) atIndex:3];
-                        [enc dispatchThreadgroups:MTLSizeMake(M_pad, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+                        [enc dispatchThreadgroups:MTLSizeMake(M_pad, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                         barrier();
                     }
 
@@ -5452,7 +5755,7 @@ std::vector<std::vector<uint32_t>> GlimmerEngine::generate_batch_greedy(
                         [enc setBuffer:impl_->buf_xnorm offset:0 atIndex:4];
                         [enc setBuffer:impl_->buf_act_sc offset:0 atIndex:5];
                         [enc setBytes:&na length:sizeof(na) atIndex:6];
-                        [enc dispatchThreadgroups:MTLSizeMake(M_pad, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+                        [enc dispatchThreadgroups:MTLSizeMake(M_pad, 1, 1) threadsPerThreadgroup:MTLSizeMake(416, 1, 1)];
                     } else {
                         impl_->encode_w4a8_sk_raw(enc, impl_->buf_xnorm, 0, impl_->buf_act_sc, 0, lw.o_proj, 0, M_pad, MG_HIDDEN, MG_Q_DIM, sk_o);
                         barrier();
@@ -5466,7 +5769,7 @@ std::vector<std::vector<uint32_t>> GlimmerEngine::generate_batch_greedy(
                         [enc setBuffer:impl_->buf_act_sc offset:0 atIndex:5];
                         [enc setBytes:&na length:sizeof(na) atIndex:6];
                         [enc setBytes:&sk_o length:sizeof(sk_o) atIndex:7];
-                        [enc dispatchThreadgroups:MTLSizeMake(M_pad, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+                        [enc dispatchThreadgroups:MTLSizeMake(M_pad, 1, 1) threadsPerThreadgroup:MTLSizeMake(416, 1, 1)];
                     }
                     barrier();
 
@@ -5497,7 +5800,7 @@ std::vector<std::vector<uint32_t>> GlimmerEngine::generate_batch_greedy(
                         [enc setBuffer:impl_->buf_xnorm offset:0 atIndex:4];
                         [enc setBuffer:impl_->buf_act_sc offset:0 atIndex:5];
                         [enc setBytes:&na length:sizeof(na) atIndex:6];
-                        [enc dispatchThreadgroups:MTLSizeMake(M_pad, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+                        [enc dispatchThreadgroups:MTLSizeMake(M_pad, 1, 1) threadsPerThreadgroup:MTLSizeMake(416, 1, 1)];
                     } else {
                         if (sk_mlp == 1u) {
                             impl_->encode_w4a8_sk_raw(enc, impl_->buf_xnorm, 0, impl_->buf_act_sc, 0, lw.mlp_gate, 0, M_pad, MG_INTERMEDIATE, MG_HIDDEN, 1u, impl_->buf_mgate, true);
@@ -5540,7 +5843,7 @@ std::vector<std::vector<uint32_t>> GlimmerEngine::generate_batch_greedy(
                         [enc setBuffer:impl_->buf_act_sc offset:0 atIndex:5];
                         [enc setBytes:&na length:sizeof(na) atIndex:6];
                         [enc setBytes:&sk_down length:sizeof(sk_down) atIndex:7];
-                        [enc dispatchThreadgroups:MTLSizeMake(M_pad, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+                        [enc dispatchThreadgroups:MTLSizeMake(M_pad, 1, 1) threadsPerThreadgroup:MTLSizeMake(416, 1, 1)];
                     }
                     barrier();
                 }
@@ -5613,9 +5916,29 @@ std::vector<std::vector<uint32_t>> GlimmerEngine::generate_batch_greedy(
     const uint32_t M_pad = ((M_tot + 31u) / 32u) * 32u;
     impl_->ensure_batch_buffers(M_tot, C);
 
+    auto is_h512_dt = [](uint32_t dt) { return dt == MGQ_I4_H512 || dt == MGQ_I8_H512; };
+    const bool batch_h512 = (M_tot >= 32u && (M_tot % 32u == 0u) &&
+                             is_h512_dt(impl_->layers[0].q_proj.dtype) &&
+                             is_h512_dt(impl_->layers[0].o_proj.dtype) &&
+                             is_h512_dt(impl_->layers[0].mlp_gate.dtype) &&
+                             is_h512_dt(impl_->layers[0].mlp_down.dtype) &&
+                             is_h512_dt(impl_->layers[0].k_proj.dtype) &&
+                             is_h512_dt(impl_->lm_head.dtype));
+    const bool batch_w4a8 = batch_h512 || (M_tot >= 64u && (M_tot % 64u == 0u) &&
+                             impl_->layers[0].q_proj.dtype == MGQ_I4_G256 &&
+                             impl_->layers[0].o_proj.dtype == MGQ_I4_G256 &&
+                             impl_->layers[0].mlp_gate.dtype == MGQ_I4_G256 &&
+                             impl_->layers[0].mlp_down.dtype == MGQ_I4_G256 &&
+                             impl_->layers[0].k_proj.dtype == MGQ_I8_G256 &&
+                             impl_->lm_head.dtype == MGQ_I8_G256);
+    // Wave 23C: Zero-Bubble Swarm MTLEvent GPU Pipelining (hides 100% of Verify CB CPU encoding behind Draft+Ctx GPU!)
+    const bool sw_gpu_pipe = (batch_h512 && !(getenv("MG_SWARM_PIPE") && atoi(getenv("MG_SWARM_PIPE")) == 0));
+    id<MTLCommandBuffer> pending_draft_cb = nil;
+
     // 2. Initial draft for all C slots in ONE TRUE BATCHED CB (1 weight read for all C slots!)
     auto td0 = std::chrono::steady_clock::now();
     double tot_verify_ms = 0.0, tot_draft_ms = 0.0;
+    double tot_verify_gpu_ms = 0.0, tot_draft_gpu_ms = 0.0;
     int spec_steps = 0;
     @autoreleasepool {
         auto tda = std::chrono::steady_clock::now();
@@ -5626,6 +5949,7 @@ std::vector<std::vector<uint32_t>> GlimmerEngine::generate_batch_greedy(
         int n_df = 0;
         for (int s = 0; s < C; ++s) {
             if (try_copy_slot(slots[s], slots[s].tree)) {
+                if (sw_gpu_pipe) std::memcpy(slots[s].tree_buf.contents, &slots[s].tree, sizeof(MgTreeOut));
                 slots[s].last_was_copy = true;
             } else {
                 df_slots[n_df] = s;
@@ -5639,12 +5963,20 @@ std::vector<std::vector<uint32_t>> GlimmerEngine::generate_batch_greedy(
             }
         }
         if (n_df > 0) {
-            id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
+            id<MTLCommandBuffer> cb = [impl_->queue commandBufferWithUnretainedReferences];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             impl_->encode_df_draft_batch(enc, n_df, df_anch.data(), df_pos.data(), df_kc_p.data(), df_vc_p.data(), df_to.data());
-            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
-            for (int k = 0; k < n_df; ++k) {
-                std::memcpy(&slots[df_slots[k]].tree, slots[df_slots[k]].tree_buf.contents, sizeof(MgTreeOut));
+            [enc endEncoding];
+            if (sw_gpu_pipe) {
+                [cb encodeSignalEvent:impl_->pipe_event value:++impl_->pipe_val];
+                [cb commit];
+                pending_draft_cb = cb;
+            } else {
+                [cb commit]; [cb waitUntilCompleted];
+                tot_draft_gpu_ms += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+                for (int k = 0; k < n_df; ++k) {
+                    std::memcpy(&slots[df_slots[k]].tree, slots[df_slots[k]].tree_buf.contents, sizeof(MgTreeOut));
+                }
             }
         }
         tot_draft_ms += std::chrono::duration<double>(std::chrono::steady_clock::now() - tda).count() * 1000.0;
@@ -5672,44 +6004,49 @@ std::vector<std::vector<uint32_t>> GlimmerEngine::generate_batch_greedy(
                 slots[s].done = true;
             }
         }
-        if (!any_active) break;
+        if (!any_active) {
+            if (pending_draft_cb != nil) { [pending_draft_cb waitUntilCompleted]; pending_draft_cb = nil; }
+            break;
+        }
 
         for (int s = 0; s < C; ++s) pos0_arr[s] = slots[s].cur_pos;
 
         // 3a. SHARED BATCHED VERIFY CB (M = C * 16 rows in ONE weight pass!)
         @autoreleasepool {
             auto tva = std::chrono::steady_clock::now();
-            uint32_t* id_ptr = (uint32_t*)impl_->buf_ids.contents;
-            for (int s = 0; s < C; ++s) std::memcpy(id_ptr + s * 16, slots[s].tree.tokens, 16 * sizeof(uint32_t));
+            if (!sw_gpu_pipe) {
+                uint32_t* id_ptr = (uint32_t*)impl_->buf_ids.contents;
+                for (int s = 0; s < C; ++s) std::memcpy(id_ptr + s * 16, slots[s].tree.tokens, 16 * sizeof(uint32_t));
+            }
 
             id<MTLCommandBuffer> cb = [impl_->queue commandBufferWithUnretainedReferences];
+            if (sw_gpu_pipe && pending_draft_cb != nil) {
+                [cb encodeWaitForEvent:impl_->pipe_event value:impl_->pipe_val];
+            }
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             auto barrier = [&]() { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
 
-                // Embed + L0 norm on all M_tot rows
-            auto is_h512_dt = [](uint32_t dt) { return dt == MGQ_I4_H512 || dt == MGQ_I8_H512; };
-            const bool batch_h512 = (M_tot >= 32u && (M_tot % 32u == 0u) &&
-                                     is_h512_dt(impl_->layers[0].q_proj.dtype) &&
-                                     is_h512_dt(impl_->layers[0].o_proj.dtype) &&
-                                     is_h512_dt(impl_->layers[0].mlp_gate.dtype) &&
-                                     is_h512_dt(impl_->layers[0].mlp_down.dtype) &&
-                                     is_h512_dt(impl_->layers[0].k_proj.dtype) &&
-                                     is_h512_dt(impl_->lm_head.dtype));
-            const bool batch_w4a8 = batch_h512 || (M_tot >= 64u && (M_tot % 64u == 0u) &&
-                                     impl_->layers[0].q_proj.dtype == MGQ_I4_G256 &&
-                                     impl_->layers[0].o_proj.dtype == MGQ_I4_G256 &&
-                                     impl_->layers[0].mlp_gate.dtype == MGQ_I4_G256 &&
-                                     impl_->layers[0].mlp_down.dtype == MGQ_I4_G256 &&
-                                     impl_->layers[0].k_proj.dtype == MGQ_I8_G256 &&
-                                     impl_->lm_head.dtype == MGQ_I8_G256);
+            // Embed + L0 norm on all M_tot rows
             {
                 MgNormArgs na{MG_HIDDEN, M_tot, MG_RMS_EPS, MG_POST_NORM_EPS, 1};
-                [enc setComputePipelineState:impl_->pso_embed_norm];
-                [enc setBuffer:impl_->buf_ids offset:0 atIndex:0];
-                [enc setBuffer:impl_->embed_tokens.buf offset:impl_->embed_tokens.offset atIndex:1];
-                [enc setBuffer:impl_->buf_h offset:0 atIndex:2];
-                [enc setBytes:&na length:sizeof(na) atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake(M_tot, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                if (sw_gpu_pipe) {
+                    MgNormArgs na16{MG_HIDDEN, 16u, MG_RMS_EPS, MG_POST_NORM_EPS, 1};
+                    [enc setComputePipelineState:impl_->pso_embed_norm];
+                    [enc setBuffer:impl_->embed_tokens.buf offset:impl_->embed_tokens.offset atIndex:1];
+                    [enc setBytes:&na16 length:sizeof(na16) atIndex:3];
+                    for (int s = 0; s < C; ++s) {
+                        [enc setBuffer:slots[s].tree_buf offset:0 atIndex:0];
+                        [enc setBuffer:impl_->buf_h offset:(NSUInteger)s * 16ULL * MG_HIDDEN * 2 atIndex:2];
+                        [enc dispatchThreadgroups:MTLSizeMake(16u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
+                } else {
+                    [enc setComputePipelineState:impl_->pso_embed_norm];
+                    [enc setBuffer:impl_->buf_ids offset:0 atIndex:0];
+                    [enc setBuffer:impl_->embed_tokens.buf offset:impl_->embed_tokens.offset atIndex:1];
+                    [enc setBuffer:impl_->buf_h offset:0 atIndex:2];
+                    [enc setBytes:&na length:sizeof(na) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(M_tot, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
                 barrier();
 
                 if (batch_w4a8) {
@@ -5719,7 +6056,7 @@ std::vector<std::vector<uint32_t>> GlimmerEngine::generate_batch_greedy(
                     [enc setBuffer:impl_->buf_xnorm offset:0 atIndex:2];
                     [enc setBuffer:impl_->buf_act_sc offset:0 atIndex:3];
                     [enc setBytes:&na length:sizeof(na) atIndex:4];
-                    [enc dispatchThreadgroups:MTLSizeMake(M_tot, 1, 1) threadsPerThreadgroup:MTLSizeMake(batch_h512 ? 512 : 256, 1, 1)];
+                    [enc dispatchThreadgroups:MTLSizeMake(M_tot, 1, 1) threadsPerThreadgroup:MTLSizeMake(batch_h512 ? 416 : 256, 1, 1)];
                 } else {
                     [enc setComputePipelineState:impl_->pso_rms_norm];
                     [enc setBuffer:impl_->buf_h offset:0 atIndex:0];
@@ -5833,13 +6170,13 @@ std::vector<std::vector<uint32_t>> GlimmerEngine::generate_batch_greedy(
                     MgQkRopeArgs qa{};
                     qa.rows = 16u; qa.start_pos = pos0_arr[s]; qa.kv_stride = lk.stride;
                     qa.ring_mask = lk.ring_mask; qa.theta = lk.is_sliding ? MG_ROPE_THETA : 0.0f;
-                    qa.is_tree = 1u;
-                    for (int ti = 0; ti < 16; ++ti) qa.tree_depth[ti] = slots[s].tree.depth[ti];
+                    qa.is_tree = sw_gpu_pipe ? 3u : 1u;
+                    if (!sw_gpu_pipe) for (int ti = 0; ti < 16; ++ti) qa.tree_depth[ti] = slots[s].tree.depth[ti];
                     impl_->encode_qk_rope_kv(enc,
                                              (NSUInteger)s * 16ULL * MG_Q_DIM * 2,
                                              (NSUInteger)s * 16ULL * MG_KV_DIM * 2,
                                              (NSUInteger)s * 16ULL * MG_KV_DIM * 2,
-                                             lk, qa);
+                                             lk, qa, slots[s].tree_buf);
                 }
                 barrier();
 
@@ -5848,12 +6185,14 @@ std::vector<std::vector<uint32_t>> GlimmerEngine::generate_batch_greedy(
                 const NSUInteger pm_slot_bytes = 16ULL * MG_HEADS * impl_->max_splits * sizeof(float);
                 std::fill(slot_fused.begin(), slot_fused.end(), (uint8_t)0);
                 bool any_non_fused = false;
-                bool batch_h512_all_short = batch_h512;
+                static const uint32_t env_sw_nax_min = getenv("MG_NAX_ATTN_MIN") ? (uint32_t)std::max(0, atoi(getenv("MG_NAX_ATTN_MIN"))) : 0u;
+                const uint32_t sw_nax_thresh = batch_h512 ? env_sw_nax_min : 512u;
+                bool batch_h512_all_short = (batch_h512 && sw_nax_thresh > 0u);
                 if (batch_h512_all_short) {
                     for (int s = 0; s < C; ++s) {
                         const auto& lk = slots[s].kv[l];
                         uint32_t eff_s = lk.is_sliding ? std::min(pos0_arr[s] + 16u, MG_SLIDING_WINDOW) : (pos0_arr[s] + 16u);
-                        if (eff_s >= 512u) { batch_h512_all_short = false; break; }
+                        if (eff_s >= sw_nax_thresh) { batch_h512_all_short = false; break; }
                     }
                 }
                 for (int s = 0; s < C; ++s) {
@@ -5861,15 +6200,17 @@ std::vector<std::vector<uint32_t>> GlimmerEngine::generate_batch_greedy(
                     uint32_t seq_end = pos0_arr[s] + 16u;
                     uint32_t eff_len = lk.is_sliding ? std::min(seq_end, MG_SLIDING_WINDOW) : seq_end;
                     bool use_fused_s = batch_h512 ? batch_h512_all_short : (batch_w4a8 && eff_len < 512u);
-                    bool use_nax_attn = (!use_fused_s && eff_len >= 512u);
-                    uint32_t splits = use_fused_s ? (batch_h512 ? 0u : 256u) : (use_nax_attn ? (eff_len >= 4096u ? 16u : 8u) : (eff_len >= 64u ? 4u : 1u));
+                    bool use_nax_attn = (!use_fused_s && eff_len >= sw_nax_thresh);
+                    uint32_t splits = use_fused_s ? (batch_h512 ? 0u : 256u) : (use_nax_attn ? (eff_len >= 4096u ? 16u : (eff_len >= 512u ? 8u : (eff_len >= 128u ? 4u : 2u))) : (eff_len >= 64u ? 4u : 1u));
                     MgAttnArgs aa{};
                     aa.rows = 16u; aa.start_pos = pos0_arr[s]; aa.kv_stride = lk.stride;
                     aa.ring_mask = lk.ring_mask; aa.window = lk.is_sliding ? MG_SLIDING_WINDOW : 0u;
-                    aa.splits = splits; aa.sm_scale = sm_scale; aa.is_tree = 1u;
+                    aa.splits = splits; aa.sm_scale = sm_scale; aa.is_tree = sw_gpu_pipe ? 3u : 1u;
                     aa.sc_row_off = (uint32_t)(s * 16);
                     aa.sc_row_stride = M_tot;
-                    for (int ti = 0; ti < 16; ++ti) { aa.tree_depth[ti] = slots[s].tree.depth[ti]; aa.tree_mask[ti] = slots[s].tree.anc_mask[ti]; }
+                    if (!sw_gpu_pipe) {
+                        for (int ti = 0; ti < 16; ++ti) { aa.tree_depth[ti] = slots[s].tree.depth[ti]; aa.tree_mask[ti] = slots[s].tree.anc_mask[ti]; }
+                    }
                     aa_slots[s] = aa;
                     slot_fused[s] = use_fused_s;
                     if (use_fused_s) {
@@ -5885,7 +6226,7 @@ std::vector<std::vector<uint32_t>> GlimmerEngine::generate_batch_greedy(
                             [enc setBuffer:impl_->buf_attn offset:attn_out_off atIndex:6];
                             [enc setBuffer:impl_->buf_act_sc offset:0 atIndex:7];
                             [enc setBytes:&aa length:sizeof(aa) atIndex:8];
-                            [enc setBuffer:impl_->buf_ids offset:0 atIndex:9];
+                            [enc setBuffer:slots[s].tree_buf offset:0 atIndex:9];
                         } else {
                             [enc setComputePipelineState:impl_->pso_attn_fused_i8];
                             [enc setBuffer:impl_->buf_q offset:(NSUInteger)s * 16ULL * MG_Q_DIM * 2 atIndex:0];
@@ -5895,7 +6236,7 @@ std::vector<std::vector<uint32_t>> GlimmerEngine::generate_batch_greedy(
                             [enc setBuffer:impl_->buf_attn offset:attn_out_off atIndex:4];
                             [enc setBuffer:impl_->buf_act_sc offset:0 atIndex:5];
                             [enc setBytes:&aa length:sizeof(aa) atIndex:6];
-                            [enc setBuffer:impl_->buf_ids offset:0 atIndex:7];
+                            [enc setBuffer:slots[s].tree_buf offset:0 atIndex:7];
                         }
                         [enc dispatchThreadgroups:MTLSizeMake(MG_HEADS >> 1, 16u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     } else {
@@ -5905,7 +6246,7 @@ std::vector<std::vector<uint32_t>> GlimmerEngine::generate_batch_greedy(
                                                  (NSUInteger)s * po_slot_bytes,
                                                  (NSUInteger)s * pm_slot_bytes,
                                                  (NSUInteger)s * pm_slot_bytes,
-                                                 lk, aa, use_nax_attn);
+                                                 lk, aa, use_nax_attn, slots[s].tree_buf);
                     }
                 }
                 barrier();
@@ -5916,7 +6257,7 @@ std::vector<std::vector<uint32_t>> GlimmerEngine::generate_batch_greedy(
                     [enc setBuffer:impl_->buf_xnorm offset:0 atIndex:1];
                     [enc setBuffer:impl_->buf_act_sc offset:0 atIndex:2];
                     [enc setBytes:dr length:sizeof(dr) atIndex:3];
-                    [enc dispatchThreadgroups:MTLSizeMake(M_tot, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+                    [enc dispatchThreadgroups:MTLSizeMake(M_tot, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     barrier();
                 } else if (any_non_fused) {
                     for (int s = 0; s < C; ++s) {
@@ -5962,7 +6303,7 @@ std::vector<std::vector<uint32_t>> GlimmerEngine::generate_batch_greedy(
                     [enc setBuffer:impl_->buf_xnorm offset:0 atIndex:4];
                     [enc setBuffer:impl_->buf_act_sc offset:0 atIndex:5];
                     [enc setBytes:&na length:sizeof(na) atIndex:6];
-                    [enc dispatchThreadgroups:MTLSizeMake(M_tot, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+                    [enc dispatchThreadgroups:MTLSizeMake(M_tot, 1, 1) threadsPerThreadgroup:MTLSizeMake(416, 1, 1)];
                     barrier();
                 } else if (batch_w4a8) {
                     impl_->encode_w4a8_sk_raw(enc, batch_h512_all_short ? impl_->buf_xnorm : impl_->buf_attn, 0, impl_->buf_act_sc, 0, lw.o_proj, 0, M_tot, MG_HIDDEN, MG_Q_DIM, sk_o);
@@ -5977,7 +6318,7 @@ std::vector<std::vector<uint32_t>> GlimmerEngine::generate_batch_greedy(
                     [enc setBuffer:impl_->buf_act_sc offset:0 atIndex:5];
                     [enc setBytes:&na length:sizeof(na) atIndex:6];
                     [enc setBytes:&sk_o length:sizeof(sk_o) atIndex:7];
-                    [enc dispatchThreadgroups:MTLSizeMake(M_tot, 1, 1) threadsPerThreadgroup:MTLSizeMake(batch_h512 ? 512 : 256, 1, 1)];
+                    [enc dispatchThreadgroups:MTLSizeMake(M_tot, 1, 1) threadsPerThreadgroup:MTLSizeMake(batch_h512 ? 416 : 256, 1, 1)];
                     barrier();
                 } else {
                     if (lw.o_proj.dtype == MGQ_I4_G128 || lw.o_proj.dtype == MGQ_I4_G256) {
@@ -6096,21 +6437,39 @@ std::vector<std::vector<uint32_t>> GlimmerEngine::generate_batch_greedy(
                     [enc dispatchThreadgroups:MTLSizeMake((count4 + 255) / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     barrier();
                 }
+                int sw_tidx = Impl::tap_index_for_layer(l);
+                bool sw_fused_tap = false;
                 if (batch_direct) {
                     impl_->encode_h512_pf(enc, impl_->buf_mact, 0, impl_->buf_act_sc, 0, lw.mlp_down, impl_->buf_upd, 0, M_tot, MG_HIDDEN, MG_INTERMEDIATE);
                     barrier();
                     bool last_l = (l == MG_LAYERS - 1);
                     const WeightView& next_pre = last_l ? impl_->final_norm : impl_->layers[l + 1].input_ln;
                     MgNormArgs na{MG_HIDDEN, M_tot, MG_RMS_EPS, MG_POST_NORM_EPS, last_l ? 0u : 1u};
-                    [enc setComputePipelineState:impl_->pso_post_add_pre_i8_h512];
-                    [enc setBuffer:impl_->buf_h offset:0 atIndex:0];
-                    [enc setBuffer:impl_->buf_upd offset:0 atIndex:1];
-                    [enc setBuffer:lw.post_ffn_ln.buf offset:lw.post_ffn_ln.offset atIndex:2];
-                    [enc setBuffer:next_pre.buf offset:next_pre.offset atIndex:3];
-                    [enc setBuffer:impl_->buf_xnorm offset:0 atIndex:4];
-                    [enc setBuffer:impl_->buf_act_sc offset:0 atIndex:5];
-                    [enc setBytes:&na length:sizeof(na) atIndex:6];
-                    [enc dispatchThreadgroups:MTLSizeMake(M_tot, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+                    if (sw_tidx >= 0) {
+                        uint32_t ti = (uint32_t)sw_tidx;
+                        [enc setComputePipelineState:impl_->pso_post_add_pre_i8_h512_tap];
+                        [enc setBuffer:impl_->buf_h offset:0 atIndex:0];
+                        [enc setBuffer:impl_->buf_upd offset:0 atIndex:1];
+                        [enc setBuffer:lw.post_ffn_ln.buf offset:lw.post_ffn_ln.offset atIndex:2];
+                        [enc setBuffer:next_pre.buf offset:next_pre.offset atIndex:3];
+                        [enc setBuffer:impl_->buf_xnorm offset:0 atIndex:4];
+                        [enc setBuffer:impl_->buf_act_sc offset:0 atIndex:5];
+                        [enc setBytes:&na length:sizeof(na) atIndex:6];
+                        [enc setBuffer:impl_->df_taps offset:0 atIndex:7];
+                        [enc setBytes:&ti length:sizeof(ti) atIndex:8];
+                        [enc dispatchThreadgroups:MTLSizeMake(M_tot, 1, 1) threadsPerThreadgroup:MTLSizeMake(416, 1, 1)];
+                        sw_fused_tap = true;
+                    } else {
+                        [enc setComputePipelineState:impl_->pso_post_add_pre_i8_h512];
+                        [enc setBuffer:impl_->buf_h offset:0 atIndex:0];
+                        [enc setBuffer:impl_->buf_upd offset:0 atIndex:1];
+                        [enc setBuffer:lw.post_ffn_ln.buf offset:lw.post_ffn_ln.offset atIndex:2];
+                        [enc setBuffer:next_pre.buf offset:next_pre.offset atIndex:3];
+                        [enc setBuffer:impl_->buf_xnorm offset:0 atIndex:4];
+                        [enc setBuffer:impl_->buf_act_sc offset:0 atIndex:5];
+                        [enc setBytes:&na length:sizeof(na) atIndex:6];
+                        [enc dispatchThreadgroups:MTLSizeMake(M_tot, 1, 1) threadsPerThreadgroup:MTLSizeMake(416, 1, 1)];
+                    }
                     barrier();
                 } else if (batch_w4a8) {
                     impl_->encode_w4a8_sk_raw(enc, impl_->buf_mact, 0, impl_->buf_act_sc, 0, lw.mlp_down, 0, M_tot, MG_HIDDEN, MG_INTERMEDIATE, sk_down);
@@ -6118,16 +6477,33 @@ std::vector<std::vector<uint32_t>> GlimmerEngine::generate_batch_greedy(
                     bool last_l = (l == MG_LAYERS - 1);
                     const WeightView& next_pre = last_l ? impl_->final_norm : impl_->layers[l + 1].input_ln;
                     MgNormArgs na{MG_HIDDEN, M_tot, MG_RMS_EPS, MG_POST_NORM_EPS, last_l ? 0u : 1u};
-                    [enc setComputePipelineState:(batch_h512 ? impl_->pso_sk_post_add_pre_i8_h512 : impl_->pso_sk_post_add_pre_i8_g256)];
-                    [enc setBuffer:impl_->buf_h offset:0 atIndex:0];
-                    [enc setBuffer:impl_->buf_sk_part offset:0 atIndex:1];
-                    [enc setBuffer:lw.post_ffn_ln.buf offset:lw.post_ffn_ln.offset atIndex:2];
-                    [enc setBuffer:next_pre.buf offset:next_pre.offset atIndex:3];
-                    [enc setBuffer:impl_->buf_xnorm offset:0 atIndex:4];
-                    [enc setBuffer:impl_->buf_act_sc offset:0 atIndex:5];
-                    [enc setBytes:&na length:sizeof(na) atIndex:6];
-                    [enc setBytes:&sk_down length:sizeof(sk_down) atIndex:7];
-                    [enc dispatchThreadgroups:MTLSizeMake(M_tot, 1, 1) threadsPerThreadgroup:MTLSizeMake(batch_h512 ? 512 : 256, 1, 1)];
+                    if (batch_h512 && sw_tidx >= 0) {
+                        uint32_t ti = (uint32_t)sw_tidx;
+                        [enc setComputePipelineState:impl_->pso_sk_post_add_pre_i8_h512_tap];
+                        [enc setBuffer:impl_->buf_h offset:0 atIndex:0];
+                        [enc setBuffer:impl_->buf_sk_part offset:0 atIndex:1];
+                        [enc setBuffer:lw.post_ffn_ln.buf offset:lw.post_ffn_ln.offset atIndex:2];
+                        [enc setBuffer:next_pre.buf offset:next_pre.offset atIndex:3];
+                        [enc setBuffer:impl_->buf_xnorm offset:0 atIndex:4];
+                        [enc setBuffer:impl_->buf_act_sc offset:0 atIndex:5];
+                        [enc setBytes:&na length:sizeof(na) atIndex:6];
+                        [enc setBytes:&sk_down length:sizeof(sk_down) atIndex:7];
+                        [enc setBuffer:impl_->df_taps offset:0 atIndex:8];
+                        [enc setBytes:&ti length:sizeof(ti) atIndex:9];
+                        [enc dispatchThreadgroups:MTLSizeMake(M_tot, 1, 1) threadsPerThreadgroup:MTLSizeMake(416, 1, 1)];
+                        sw_fused_tap = true;
+                    } else {
+                        [enc setComputePipelineState:(batch_h512 ? impl_->pso_sk_post_add_pre_i8_h512 : impl_->pso_sk_post_add_pre_i8_g256)];
+                        [enc setBuffer:impl_->buf_h offset:0 atIndex:0];
+                        [enc setBuffer:impl_->buf_sk_part offset:0 atIndex:1];
+                        [enc setBuffer:lw.post_ffn_ln.buf offset:lw.post_ffn_ln.offset atIndex:2];
+                        [enc setBuffer:next_pre.buf offset:next_pre.offset atIndex:3];
+                        [enc setBuffer:impl_->buf_xnorm offset:0 atIndex:4];
+                        [enc setBuffer:impl_->buf_act_sc offset:0 atIndex:5];
+                        [enc setBytes:&na length:sizeof(na) atIndex:6];
+                        [enc setBytes:&sk_down length:sizeof(sk_down) atIndex:7];
+                        [enc dispatchThreadgroups:MTLSizeMake(M_tot, 1, 1) threadsPerThreadgroup:MTLSizeMake(batch_h512 ? 416 : 256, 1, 1)];
+                    }
                     barrier();
                 } else {
                     if (lw.mlp_down.dtype == MGQ_I4_G128 || lw.mlp_down.dtype == MGQ_I4_G256) {
@@ -6165,9 +6541,8 @@ std::vector<std::vector<uint32_t>> GlimmerEngine::generate_batch_greedy(
                     [enc dispatchThreadgroups:MTLSizeMake(M_tot, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     barrier();
                 }
-                int tidx = Impl::tap_index_for_layer(l);
-                if (tidx >= 0) {
-                    DfTapArgsHost ta{M_tot, (uint32_t)tidx};
+                if (sw_tidx >= 0 && !sw_fused_tap) {
+                    DfTapArgsHost ta{M_tot, (uint32_t)sw_tidx};
                     [enc setComputePipelineState:impl_->pso_df_tap];
                     [enc setBuffer:impl_->buf_h offset:0 atIndex:0];
                     [enc setBuffer:impl_->df_taps offset:0 atIndex:1];
@@ -6212,6 +6587,16 @@ std::vector<std::vector<uint32_t>> GlimmerEngine::generate_batch_greedy(
             }
 
             [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            tot_verify_gpu_ms += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+            if (pending_draft_cb != nil) {
+                tot_draft_gpu_ms += (pending_draft_cb.GPUEndTime - pending_draft_cb.GPUStartTime) * 1000.0;
+                pending_draft_cb = nil;
+            }
+            if (sw_gpu_pipe) {
+                for (int s = 0; s < C; ++s) {
+                    if (!slots[s].done) std::memcpy(&slots[s].tree, slots[s].tree_buf.contents, sizeof(MgTreeOut));
+                }
+            }
             std::memcpy(preds.data(), impl_->buf_out_tok.contents, M_tot * sizeof(uint32_t));
             tot_verify_ms += std::chrono::duration<double>(std::chrono::steady_clock::now() - tva).count() * 1000.0;
         }
@@ -6313,12 +6698,26 @@ std::vector<std::vector<uint32_t>> GlimmerEngine::generate_batch_greedy(
             if (n_df > 0) {
                 impl_->encode_df_draft_batch(enc, n_df, df_anch.data(), df_pos.data(), df_kc_p.data(), df_vc_p.data(), df_to.data());
             }
-            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
             for (int s = 0; s < C; ++s) {
                 if (slots[s].done) continue;
-                if (!use_copy[s]) std::memcpy(&slots[s].tree, slots[s].tree_buf.contents, sizeof(MgTreeOut));
-                else slots[s].tree = next_trees[s];
+                if (use_copy[s]) {
+                    slots[s].tree = next_trees[s];
+                    if (sw_gpu_pipe) std::memcpy(slots[s].tree_buf.contents, &next_trees[s], sizeof(MgTreeOut));
+                }
                 slots[s].last_was_copy = use_copy[s];
+            }
+            [enc endEncoding];
+            if (sw_gpu_pipe) {
+                [cb encodeSignalEvent:impl_->pipe_event value:++impl_->pipe_val];
+                [cb commit];
+                pending_draft_cb = cb;
+            } else {
+                [cb commit]; [cb waitUntilCompleted];
+                tot_draft_gpu_ms += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+                for (int s = 0; s < C; ++s) {
+                    if (slots[s].done) continue;
+                    if (!use_copy[s]) std::memcpy(&slots[s].tree, slots[s].tree_buf.contents, sizeof(MgTreeOut));
+                }
             }
             tot_draft_ms += std::chrono::duration<double>(std::chrono::steady_clock::now() - tda).count() * 1000.0;
         }
@@ -6329,8 +6728,10 @@ std::vector<std::vector<uint32_t>> GlimmerEngine::generate_batch_greedy(
     for (int s = 0; s < C; ++s) total_gen += (int)outs[s].size();
     int total_dec = std::max(0, total_gen - C);
     if (spec_steps > 0) {
-        printf("[batch C=%d profile] Avg Verify CB (M=%u): %.2f ms | Avg Draft+Ctx CB: %.2f ms | Total/step: %.2f ms\n",
-               C, M_tot, tot_verify_ms / spec_steps, tot_draft_ms / spec_steps, (tot_verify_ms + tot_draft_ms) / spec_steps);
+        printf("[batch C=%d profile] Avg Verify CB (M=%u): %.2f ms (GPU %.2f ms) | Avg Draft+Ctx CB: %.2f ms (GPU %.2f ms) | Total/step: %.2f ms (pipe=%d)\n",
+               C, M_tot, tot_verify_ms / spec_steps, tot_verify_gpu_ms / spec_steps,
+               tot_draft_ms / spec_steps, tot_draft_gpu_ms / spec_steps,
+               (tot_verify_ms + tot_draft_ms) / spec_steps, (int)sw_gpu_pipe);
     }
     if (stats) {
         stats->concurrency = C;
