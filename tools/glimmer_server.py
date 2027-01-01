@@ -301,6 +301,9 @@ class GlimmerWorker:
                         if self.queue[0].stream_q is not None and batch:
                             break
                         batch.append(self.queue.popleft())
+                    # Keep batched M_tot = C*16 divisible by 32 (even C) for full H512 NAX path
+                    if len(batch) > 1 and (len(batch) % 2 == 1):
+                        self.queue.appendleft(batch.pop())
 
             try:
                 if len(batch) == 1 and batch[0].stream_q is not None:

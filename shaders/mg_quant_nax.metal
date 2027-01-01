@@ -3842,7 +3842,11 @@ inline void mg_run_w4a8_h512_pf(
             outTile[i] = OutT(float(cTile[i]) * s_sr[idx[0]] * s_ar[idx[1]]);
         }
     auto tC = tensor<device OutT, dextents<int32_t, 2>, tensor_inline>(C, dextents<int32_t, 2>(int32_t(a.N), int32_t(a.M)));
-    outTile.store(tC.template slice<BN, BM>(n0, m0));
+    if (m0 + BM <= int(a.M) && n0 + BN <= int(a.N)) {
+        outTile.store(tC.template slice<BN, BM>(n0, m0));
+    } else {
+        outTile.store(tC.slice(n0, m0));
+    }
 }
 
 template <int BM, int BN, int SG, bool RELAXED, typename OutT>
@@ -3894,7 +3898,11 @@ inline void mg_run_w8a8_h512_pf(
             outTile[i] = OutT(float(cTile[i]) * s_sr[idx[0]] * s_ar[idx[1]]);
         }
     auto tC = tensor<device OutT, dextents<int32_t, 2>, tensor_inline>(C, dextents<int32_t, 2>(int32_t(a.N), int32_t(a.M)));
-    outTile.store(tC.template slice<BN, BM>(n0, m0));
+    if (m0 + BM <= int(a.M) && n0 + BN <= int(a.N)) {
+        outTile.store(tC.template slice<BN, BM>(n0, m0));
+    } else {
+        outTile.store(tC.slice(n0, m0));
+    }
 }
 
 // Wave 23A: Upgraded 64x64 sg2 to universal N-Outer/M-Inner Grouped Swizzle!

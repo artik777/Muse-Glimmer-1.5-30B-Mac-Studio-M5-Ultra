@@ -6068,9 +6068,9 @@ std::vector<std::vector<uint32_t>> GlimmerEngine::generate_batch_greedy(
                 barrier();
             }
 
-            // 52 layers: Wave 18 Direct dynamic_extent H512 (M>=128, ZERO partials!) or Split-K for M<128!
+            // 52 layers: Wave 18 Direct dynamic_extent H512 (M>=96, ZERO partials!) or Split-K for M<96!
             static const bool env_batch_direct = !getenv("MG_BATCH_DIRECT") || atoi(getenv("MG_BATCH_DIRECT")) != 0;
-            const bool batch_direct = (batch_h512 && (M_tot > 128u || (M_tot >= 128u && env_batch_direct)));
+            const bool batch_direct = (batch_h512 && (M_tot > 128u || (M_tot >= 96u && env_batch_direct)));
             const uint32_t sk_q    = batch_h512 ? 2u : ((M_pad <= 64u) ? 4u : 2u);
             const uint32_t sk_o    = batch_h512 ? 2u : ((M_pad <= 64u) ? 4u : 2u);
             const uint32_t sk_mlp  = batch_h512 ? ((M_pad <= 64u) ? 1u : 2u) : (batch_w4a8 ? 2u : ((M_pad <= 64u) ? 4u : 2u));
